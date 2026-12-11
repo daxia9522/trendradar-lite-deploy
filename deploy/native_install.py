@@ -9,6 +9,9 @@ import shlex
 import sys
 from pathlib import Path
 
+_DEPLOY_DIR = str(Path(__file__).resolve().parent)
+if _DEPLOY_DIR not in sys.path:
+    sys.path.insert(0, _DEPLOY_DIR)
 from envfile import ConfigError, atomic_write, read_env
 from native_config import config_home, TIMER_NAMES, UnitTransaction
 
@@ -74,8 +77,7 @@ def install_units(app: Path, env: Path, units: Path, runner=None) -> bool:
     is_new = not any(path.exists() for path in timer_paths)
     values = read_env(env)
     if is_new:
-        required = {"TZ", "CRAWLER_MINUTE", "MORNING_PUSH_TIME", "NOON_PUSH_TIME", "EVENING_PUSH_TIME",
-                    "DAILY_SUMMARY_TIME", "WEEKLY_WEEKDAY", "WEEKLY_HOUR", "WEEKLY_MINUTE"}
+        required = {"TZ", "CRAWLER_MINUTE", "WEEKLY_WEEKDAY", "WEEKLY_HOUR", "WEEKLY_MINUTE"}
         if not all(values.get(key) for key in required):
             raise ConfigError("尚无 timer 且 env 时间配置不完整；请先 --configure 明确确认时间配置")
         try:

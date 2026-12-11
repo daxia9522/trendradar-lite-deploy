@@ -84,15 +84,12 @@ def _run_doctor(config_path: Optional[str] = None) -> bool:
         _record_doctor_result(results, "fail", "Python版本", f"{py_version} (不满足 >= 3.10)")
 
     # 2) 关键文件检查
-    if config_path is None:
-        config_path = os.environ.get("CONFIG_PATH", "config/config.yaml")
+    from trendradar.core.push_slots import resolve_config_path
+    config_path = resolve_config_path(config_path)
 
     required_files = [
         (config_path, "主配置文件"),
         ("config/frequency_words.txt", "关键词文件"),
-    ]
-    optional_files = [
-        ("config/timeline.yaml", "调度文件"),
     ]
 
     for path_str, desc in required_files:
@@ -100,12 +97,6 @@ def _run_doctor(config_path: Optional[str] = None) -> bool:
             _record_doctor_result(results, "pass", desc, f"已找到: {path_str}")
         else:
             _record_doctor_result(results, "fail", desc, f"缺失: {path_str}")
-
-    for path_str, desc in optional_files:
-        if Path(path_str).exists():
-            _record_doctor_result(results, "pass", desc, f"已找到: {path_str}")
-        else:
-            _record_doctor_result(results, "warn", desc, f"未找到: {path_str}（将使用默认调度模板）")
 
     # 3) 配置加载检查
     try:
@@ -358,8 +349,8 @@ def main() -> int:
 
         # 处理状态查看命令
         if args.show_schedule:
-            _handle_status_commands(config)
-            return 0
+            ok = _handle_status_commands(config)
+            return 0 if ok else 1
 
         # 处理通知测试命令
         if args.test_notification:
@@ -389,11 +380,12 @@ def main() -> int:
         return 1
 
 
-def _handle_status_commands(config: Dict) -> None:
+def _handle_status_commands(config: Dict) -> bool:
     """处理状态查看命令 - 显示当前调度状态"""
     from trendradar.context import AppContext
 
     ctx = AppContext(config)
+    ok = True
 
     print("=" * 60)
     print(f"TrendRadar v{__version__} 调度状态")
@@ -410,11 +402,19 @@ def _handle_status_commands(config: Dict) -> None:
         print(f"📅 当前日期: {date_str}")
 
         print(f"\n📋 调度信息:")
-        print(f"  日计划: {schedule.day_plan}")
+        print(f"  调度模式: {'已启用 (push_slots)' if scheduler.enabled else '已禁用（每次运行均分析并推送）'}")
+        if scheduler.enabled:
+            if scheduler.slots:
+                slots_str = ", ".join(f"{s.time}:{s.mode}" for s in scheduler.slots)
+                print(f"  推送槽位: {slots_str}")
+            else:
+                print(f"  推送槽位: 无（仅采集）")
         if schedule.period_key:
-            print(f"  当前时间段: {schedule.period_name or schedule.period_key} ({schedule.period_key})")
+            print(f"  当前槽位: {schedule.period_name or schedule.period_key} ({schedule.period_key})")
+        elif not scheduler.enabled:
+            print(f"  当前槽位: 调度已禁用（按默认报告模式执行）")
         else:
-            print(f"  当前时间段: 无（使用默认配置）")
+            print(f"  当前槽位: 无（仅采集）")
 
         print(f"\n🔧 行为开关:")
         print(f"  采集数据: {'✅ 是' if schedule.collect else '❌ 否'}")
@@ -423,22 +423,28 @@ def _handle_status_commands(config: Dict) -> None:
         print(f"  报告模式: {schedule.report_mode}")
 
         if schedule.period_key:
+            from trendradar.daily_flow.publication import PublicationBeacon
+            biz_date = schedule.business_date or date_str
             print(f"\n🔁 一次性控制:")
             if schedule.once_analyze:
-                already_analyzed = scheduler.already_executed(schedule.period_key, "analyze", date_str)
+                already_analyzed = scheduler.already_executed(schedule.period_key, "analyze", biz_date)
                 print(f"  AI 分析:  仅一次 {'(今日已执行 ⚠️)' if already_analyzed else '(今日未执行 ✅)'}")
             else:
                 print(f"  AI 分析:  不限次数")
             if schedule.once_push:
-                already_pushed = scheduler.already_executed(schedule.period_key, "push", date_str)
+                beacon = PublicationBeacon(ctx.get_storage_manager().data_dir)
+                expected_window = f"{biz_date}:{schedule.period_key}"
+                already_pushed = beacon.load().get("window") == expected_window
                 print(f"  推送通知: 仅一次 {'(今日已执行 ⚠️)' if already_pushed else '(今日未执行 ✅)'}")
             else:
                 print(f"  推送通知: 不限次数")
 
     except Exception as e:
+        ok = False
         print(f"\n❌ 获取调度状态失败: {e}")
 
     print("\n" + "=" * 60)
 
     # 清理资源
     ctx.cleanup()
+    return ok

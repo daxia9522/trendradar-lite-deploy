@@ -20,7 +20,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 # Also works when loaded by importlib and when invoked from another directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from envfile import ConfigError, read_env
-from delivery_windows import DELIVERY_DEFAULTS, DeliveryWindowError, delivery_times
+from delivery_windows import (
+    DEFAULT_PUSH_SLOTS,
+    DeliveryWindowError,
+    format_push_slots,
+    is_valid_time,
+    parse_push_slots,
+)
 from ai_settings import (AI_FILE_HELP, AI_SETUP_HELP, GROUP_KEY_FIELDS, GROUP_KEY_FILE_FIELDS, GROUP_ENDPOINT_FIELDS,
                          RETIRED_AI_ENV_KEYS, retired_ai_errors)
 
@@ -48,10 +54,7 @@ FIELDS = [
     ("PLATFORMS_API_FALLBACK_URLS", "采集备用接口", False, "多个 HTTP(S) URL 用逗号分隔"),
     ("TZ", "时区", True, "Asia/Shanghai"),
     ("CRAWLER_MINUTE", "每小时采集分钟", False, "0-59"),
-    ("MORNING_PUSH_TIME", "早间推送时间", False, "07:00"),
-    ("NOON_PUSH_TIME", "午间推送时间", False, "12:00"),
-    ("EVENING_PUSH_TIME", "傍晚推送时间", False, "18:00"),
-    ("DAILY_SUMMARY_TIME", "全天汇总时间", False, "22:00"),
+    ("PUSH_SLOTS", "推送槽位", False, f"HH:MM:current 或 HH:MM:daily，逗号分隔；如 {DEFAULT_PUSH_SLOTS}；留空仅采集"),
     ("WEEKLY_WEEKDAY", "周报星期", False, "0=周一，6=周日"),
     ("WEEKLY_HOUR", "周报小时", False, "0-23"),
     ("WEEKLY_MINUTE", "周报分钟", False, "0-59"),
@@ -81,7 +84,22 @@ def render(
     for key, label, required, hint in _fields_for(deployment):
         value = "" if key in SECRET_FIELDS else values.get(key, "")
         placeholder = "已保存，留空保持不变，:clear 清空" if key in SECRET_FIELDS and values.get(key) else hint
-        input_type = "password" if key in SECRET_FIELDS else "time" if key.endswith("_PUSH_TIME") or key == "DAILY_SUMMARY_TIME" else "text"
+        input_type = "password" if key in SECRET_FIELDS else "text"
+        helper = ""
+        if key == "PUSH_SLOTS":
+            helper = (
+                f'<small class=hint>模板（可直接复制修改）：<code>{html.escape(DEFAULT_PUSH_SLOTS)}</code>'
+                '（<code>current</code>=当前热榜，<code>daily</code>=全天汇总；支持 7:30 简写，同小时不可重复）</small>'
+            )
+            if key not in values:
+                placeholder = "未设置（沿用 config.yaml）；输入 :clear 设为仅采集，或粘贴上面模板修改"
+                value = ""
+            elif not values[key]:
+                placeholder = "已显式清空（仅采集不推送）；输入 :inherit 恢复沿用 YAML，或粘贴模板重新启用"
+                value = ""
+            else:
+                value = values[key]
+                placeholder = "输入槽位，:clear 设为仅采集，或 :inherit 恢复沿用 YAML"
         if url_field_never_renders(key, value):
             # The raw value stays server-side only; blank submits keep the draft.
             value = ""
@@ -91,6 +109,7 @@ def render(
             placeholder = "无效布尔值，内容隐藏；留空保持不变，输入 :clear 清空"
         field = (
             f'<label><span>{html.escape(label)}{" *" if required else ""}</span>'
+            f'{helper}'
             f'<input name="{key}" type="{input_type}" '
             f'value="{html.escape(value)}" placeholder="{html.escape(placeholder)}"'
             f'{" required" if required and not values.get(key) else ""}></label>'
@@ -114,6 +133,7 @@ body{{font:16px system-ui,sans-serif;max-width:760px;margin:32px auto;padding:0 
 main{{background:white;padding:28px;border:1px solid #d9e0e7;border-radius:8px;box-shadow:0 2px 8px #0001}}
 h1{{font-size:24px;margin-top:0}} h2{{font-size:17px;margin:0 0 13px}} p{{color:#52606d}} form{{display:grid;gap:24px}}
 section{{display:grid;gap:13px}} label{{display:grid;gap:6px;font-weight:600}} input{{font:inherit;padding:10px;border:1px solid #b8c2cc;border-radius:5px}}
+.hint{{font-weight:400;font-size:13px;color:#52606d}} .hint code{{background:#eef2f6;padding:2px 6px;border-radius:4px;user-select:all}}
 button{{font:inherit;padding:11px 16px;background:#1769aa;color:white;border:0;border-radius:5px;cursor:pointer}}
 .ok{{padding:12px;background:#e3f6e8;color:#176b35;margin:14px 0}} .error{{padding:12px;background:#fde8e8;color:#a11;margin:14px 0}}
 </style><main><h1>TrendRadar Lite 配置</h1>
@@ -134,19 +154,9 @@ def validate(values: dict[str, str], deployment: str = "linux", *, check_deliver
         if key not in APP_BOOLEAN_KEYS:
             errors.extend(validate_field(key, values.get(key, "")))
     errors.extend(validate_app_booleans(values))
-    if check_delivery_windows:
-        try:
-            delivery_times(values)
-        except DeliveryWindowError as error:
-            if error.code == "overlap":
-                errors.append("四个推送时间不能重复或位于同一小时：推送窗口从触发时间持续至该小时 :59（未填写项使用默认时间）")
-            # validate_field already reports malformed times with the field name.
     if values.get("TIMEZONE") and values.get("TZ") and values["TIMEZONE"] != values["TZ"]:
         errors.append("TIMEZONE 与 TZ 冲突；请在时间菜单确认统一时区后保存")
     return errors
-
-
-TIME_FIELDS = tuple(DELIVERY_DEFAULTS)
 
 
 def validate_app_booleans(values: dict[str, str]) -> list[str]:
@@ -163,6 +173,16 @@ def validate_field(key: str, value: str) -> list[str]:
         return []
     if key in RETIRED_AI_ENV_KEYS:
         return retired_ai_errors({key: value})
+    if key == "PUSH_SLOTS":
+        try:
+            parse_push_slots(value)
+        except DeliveryWindowError as error:
+            if error.code == "overlap":
+                return ["PUSH_SLOTS 中任意两个推送槽位不能位于同一小时（每个窗口持续至该小时 :59）"]
+            return ["PUSH_SLOTS 格式无效，请使用逗号分隔的 HH:MM:current 或 HH:MM:daily（例如 07:00:current,12:00:current,21:00:daily）"]
+        return []
+    if key == "WEEKLY_TIME":
+        return [] if is_valid_time(value) else ["WEEKLY_TIME 必须使用 HH:MM 格式"]
     ranges = {
         "EMAIL_SMTP_PORT": (1, 65535),
         "CRAWLER_MINUTE": (0, 59),
@@ -178,8 +198,6 @@ def validate_field(key: str, value: str) -> list[str]:
             return [f"{key} 必须是整数"]
         if not minimum <= number <= maximum:
             return [f"{key} 必须在 {minimum}-{maximum} 之间"]
-    if key in TIME_FIELDS and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
-        return [f"{key} 必须使用 HH:MM 格式"]
     if key in BOOLEAN_KEYS and value.strip().lower() not in ("", "true", "false", "1", "0"):
         return [f"{key} 必须是 true/false/1/0，或留空"]
     if key == "STORAGE_BACKEND" and value not in ("local", "remote", "auto"):
@@ -249,7 +267,7 @@ def _prompt_field(
 MENU_SECTIONS = {
     "1": ("邮件推送", [field[0] for field in FIELDS if field[0].startswith("EMAIL_")]),
     "2": ("AI 开关与连接组变量", ["AI_ANALYSIS_ENABLED", "AI_FILTER_ENABLED", *GROUP_KEY_FIELDS, *GROUP_KEY_FILE_FIELDS, *GROUP_ENDPOINT_FIELDS]),
-    "3": ("采集与推送时间", ["CRAWLER_MINUTE", *TIME_FIELDS, "WEEKLY_WEEKDAY", "WEEKLY_TIME", "TZ"]),
+    "3": ("采集与推送时间", ["CRAWLER_MINUTE", "PUSH_SLOTS", "WEEKLY_WEEKDAY", "WEEKLY_TIME", "TZ"]),
     "4": ("高级配置", ["PLATFORMS_API_URL", "PLATFORMS_API_FALLBACK_URLS"]),
     "6": ("存储配置", ["STORAGE_BACKEND", "S3_BUCKET_NAME", "S3_ENDPOINT_URL",
                       "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_REGION"]),
@@ -313,8 +331,24 @@ def boolean_field_never_renders(key: str, value: str) -> bool:
 
 
 def changes_between(before: dict[str, str], after: dict[str, str]) -> dict[str, str]:
-    return {key: after.get(key, "") for key in set(before) | set(after)
-            if before.get(key, "") != after.get(key, "")}
+    changed = {}
+    for key in set(before) | set(after):
+        if key == "PUSH_SLOTS":
+            if (key in before) != (key in after) or before.get(key, "") != after.get(key, ""):
+                changed[key] = after.get(key, "")
+        elif before.get(key, "") != after.get(key, ""):
+            changed[key] = after.get(key, "")
+    return changed
+
+
+def _display_field_in(key: str, mapping: dict[str, str]) -> str:
+    if key == "PUSH_SLOTS":
+        if key not in mapping:
+            return "<未设置（沿用 config.yaml）>"
+        if not mapping[key]:
+            return "<已显式清空（仅采集不推送）>"
+        return mapping[key]
+    return display_value(key, mapping.get(key, ""))
 
 
 def change_lines(before: dict[str, str], after: dict[str, str]) -> list[str]:
@@ -324,7 +358,7 @@ def change_lines(before: dict[str, str], after: dict[str, str]) -> list[str]:
             operation = "将清空" if not value else "将替换" if before.get(key) else "将新增"
             shown = f"{operation}（内容隐藏）"
         else:
-            shown = f"{display_value(key, before.get(key, ''))} → {display_value(key, value)}"
+            shown = f"{_display_field_in(key, before)} → {_display_field_in(key, after)}"
         lines.append(f"{key}: {shown}")
     return lines
 
@@ -345,6 +379,28 @@ def edit_native_field(key: str, values: dict[str, str]) -> None:
     _, label, required, hint = FIELD_MAP[key]
     current = _native_value(key, values)
     while True:
+        if key == "PUSH_SLOTS":
+            print(f"  模板（可直接复制修改）: {DEFAULT_PUSH_SLOTS}", flush=True)
+            print("  说明: current=当前热榜, daily=全天汇总; 支持 7:30 简写; 同小时不可重复", flush=True)
+            prompt = (
+                f"{label} [{_display_field_in(key, values)}]"
+                f"（回车保留，:cancel 取消，:clear 设为仅采集，:inherit 恢复沿用 config.yaml）: "
+            )
+            entered = input(prompt).strip()
+            if entered in ("", ":cancel"):
+                return
+            if entered == ":inherit":
+                values.pop("PUSH_SLOTS", None)
+                return
+            if entered == ":clear":
+                values["PUSH_SLOTS"] = ""
+                return
+            errors = validate_field(key, entered)
+            if errors:
+                print("\n".join(errors), flush=True)
+                continue
+            values[key] = format_push_slots(parse_push_slots(entered))
+            return
         note = "1 启用 / 2 禁用" if key in ("AI_ANALYSIS_ENABLED", "AI_FILTER_ENABLED") else hint
         prompt = f"{label} [{display_value(key, current)}]（{note}；回车保留，:cancel 取消"
         prompt += "）: " if required else "，:clear 清空）: "
@@ -360,9 +416,7 @@ def edit_native_field(key: str, values: dict[str, str]) -> None:
             entered = ""
         if key in ("AI_ANALYSIS_ENABLED", "AI_FILTER_ENABLED"):
             entered = {"1": "true", "2": "false"}.get(entered, entered.lower())
-        errors = validate_field("MORNING_PUSH_TIME" if key == "WEEKLY_TIME" else key, entered)
-        if key in TIME_FIELDS and entered and any(values.get(other) == entered for other in TIME_FIELDS if other != key):
-            errors.append("四个推送时间不能重复")
+        errors = validate_field(key, entered)
         if errors:
             print("\n".join(errors), flush=True)
             continue
@@ -407,8 +461,13 @@ def configure_terminal(output: Path, *, application=None, install: bool = False)
                 if choice == "3":
                     print("n 将检测到的时间补全为明确配置（保存时需确认规范化）；0 返回", flush=True)
                 for index, key in enumerate(keys, 1):
-                    pending = " [待保存]" if _native_value(key, values) != _native_value(key, before) else ""
-                    print(f"{index} {FIELD_MAP[key][1]}: {display_value(key, _native_value(key, values))}{pending}", flush=True)
+                    if key == "PUSH_SLOTS":
+                        pending = " [待保存]" if ((key in values) != (key in before) or values.get(key, "") != before.get(key, "")) else ""
+                        shown_val = _display_field_in(key, values)
+                    else:
+                        pending = " [待保存]" if _native_value(key, values) != _native_value(key, before) else ""
+                        shown_val = display_value(key, _native_value(key, values))
+                    print(f"{index} {FIELD_MAP[key][1]}: {shown_val}{pending}", flush=True)
                 selection = input("字段编号（0 返回）: ").strip().lower()
                 if selection in ("0", "", "q"):
                     break
@@ -417,7 +476,7 @@ def configure_terminal(output: Path, *, application=None, install: bool = False)
                         print("此自定义时间配置不支持自动迁移，请手工处理。", flush=True)
                         continue
                     for key, value in app.schedule.suggested.items():
-                        if key in SCHEDULE_KEYS and not values.get(key):
+                        if key in SCHEDULE_KEYS and key != "PUSH_SLOTS" and not values.get(key):
                             values[key] = value
                     if values.get("TIMEZONE") and values.get("TZ") != values["TIMEZONE"]:
                         values["TZ"] = values["TIMEZONE"]
@@ -442,7 +501,9 @@ def configure_terminal(output: Path, *, application=None, install: bool = False)
             check_values = dict(values)
             if schedule_changed:
                 for key, suggestion in app.schedule.suggested.items():
-                    if key not in values or (not values[key] and not before.get(key)):
+                    if key == "PUSH_SLOTS":
+                        continue
+                    elif key not in values or (not values[key] and not before.get(key)):
                         check_values[key] = suggestion
             # Existing missing TZ is legacy state, not permission to silently normalize it.
             if not schedule_changed:
@@ -456,7 +517,7 @@ def configure_terminal(output: Path, *, application=None, install: bool = False)
                 print("\n".join(errors), flush=True)
                 continue
             if schedule_changed and app.schedule.warnings:
-                print("时间配置将规范化：四次推送窗口从指定触发时间持续至该小时 :59，timer 显式使用 TZ。", flush=True)
+                print("时间配置将规范化：每个推送槽位窗口从触发时间持续至该小时 :59，timer 显式使用 TZ。", flush=True)
                 for warning in app.schedule.warnings:
                     print(f"警告：{warning}", flush=True)
                 if input("确认规范化时间配置？[y/N]: ").strip().lower() != "y":
@@ -470,7 +531,8 @@ def configure_terminal(output: Path, *, application=None, install: bool = False)
             if input("确认保存并应用？[y/N]: ").strip().lower() != "y":
                 continue
             try:
-                result = app.save(values, normalize=normalize)
+                removed = ("PUSH_SLOTS",) if ("PUSH_SLOTS" in before and "PUSH_SLOTS" not in values) else ()
+                result = app.save(values, normalize=normalize, remove=removed)
             except (ConfigError, OSError) as error:
                 print(str(error) if isinstance(error, ConfigError) else "保存失败，未完成应用；请检查文件权限与私有备份。", flush=True)
                 continue
@@ -575,7 +637,7 @@ def serve(
             page = render(values, errors, saved)
             if application.schedule.warnings:
                 notice = "<p>时间配置警告：" + "；".join(html.escape(x) for x in application.schedule.warnings) + "</p>"
-                notice += '<label><input type="checkbox" name="_normalize_schedule" value="yes">确认规范化时间配置（将推送窗口收敛到指定分钟）</label>'
+                notice += '<label><input type="checkbox" name="_normalize_schedule" value="yes">确认规范化时间配置（每个推送槽位窗口从触发时间持续至该小时 :59，timer 显式使用 TZ）</label>'
                 page = page.replace('<form method="post">', '<form method="post">' + notice)
             return page
 
@@ -606,8 +668,25 @@ def serve(
             submitted = dict(current)
             submitted.update({
                 key: form[key][0] if key in SECRET_FIELDS else form[key][0].strip()
-                for key, *_rest in _fields_for("linux") if key in form
+                for key, *_rest in _fields_for("linux") if key in form and key != "PUSH_SLOTS"
             })
+            if "PUSH_SLOTS" in form:
+                entered_slots = form["PUSH_SLOTS"][0].strip()
+                if entered_slots == ":inherit":
+                    submitted.pop("PUSH_SLOTS", None)
+                elif entered_slots == CLEAR_SENTINEL:
+                    submitted["PUSH_SLOTS"] = ""
+                elif entered_slots:
+                    if not validate_field("PUSH_SLOTS", entered_slots):
+                        submitted["PUSH_SLOTS"] = format_push_slots(parse_push_slots(entered_slots))
+                    else:
+                        submitted["PUSH_SLOTS"] = entered_slots
+                elif "PUSH_SLOTS" in current:
+                    # Empty submit when PUSH_SLOTS was already set means explicit empty (collect-only).
+                    submitted["PUSH_SLOTS"] = ""
+                else:
+                    # Unset (inheriting config.yaml) + blank submit -> keep inheriting.
+                    submitted.pop("PUSH_SLOTS", None)
             for key in (*CREDENTIAL_URL_FIELDS, *BOOLEAN_KEYS):
                 if key not in form and key not in BOOLEAN_KEYS:
                     continue
@@ -628,12 +707,19 @@ def serve(
             from native_config import SCHEDULE_KEYS
             if normalize:
                 for key, suggestion in application.schedule.suggested.items():
-                    if not submitted.get(key) and not document.values.get(key):
+                    if key == "PUSH_SLOTS":
+                        continue
+                    elif not submitted.get(key) and not document.values.get(key):
                         submitted[key] = suggestion
                 if submitted.get("TIMEZONE") and submitted.get("TZ"):
                     submitted["TIMEZONE"] = submitted["TZ"]
                 check_values = dict(submitted)
-            elif not any(submitted.get(key, "") != document.values.get(key, "") for key in SCHEDULE_KEYS):
+            elif not any(
+                ((key in submitted) != (key in document.values) or submitted.get(key, "") != document.values.get(key, ""))
+                if key == "PUSH_SLOTS"
+                else submitted.get(key, "") != document.values.get(key, "")
+                for key in SCHEDULE_KEYS
+            ):
                 if not check_values.get("TZ"):
                     check_values["TZ"] = submitted.get("TIMEZONE") or "Asia/Shanghai"
                 check_values.pop("TIMEZONE", None)
@@ -650,7 +736,8 @@ def serve(
                 self.send_page(self.page(current).replace('<form method="post">', notice + '<form method="post">'))
                 return
             try:
-                application.save(submitted, normalize=normalize)
+                removed = ("PUSH_SLOTS",) if ("PUSH_SLOTS" in document.values and "PUSH_SLOTS" not in submitted) else ()
+                application.save(submitted, normalize=normalize, remove=removed)
             except (ConfigError, OSError) as error:
                 message = str(error) if isinstance(error, ConfigError) else "保存或应用失败，请检查文件权限及私有备份"
                 self.send_page(self.page(submitted, [message]), 409)

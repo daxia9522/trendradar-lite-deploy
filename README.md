@@ -18,8 +18,7 @@
 
 | 文件 | 作用 |
 |---|---|
-| `config/config.yaml` | 新闻源、报告、存储、模型连接组与四项AI任务 |
-| `config/timeline.yaml` | 日报推送窗口和执行策略 |
+| `config/config.yaml` | 新闻源、报告、默认推送槽位、存储、模型连接组与四项AI任务 |
 | `config/frequency_words.txt` | 关键词筛选及AI筛选失败时的兜底规则 |
 | `config/ai_filter/tags.yaml` | 六栏描述及展示上限 |
 | `config/ai_filter/prompt.txt` | 标题分类提示词 |
@@ -63,17 +62,14 @@ SMTP服务器和端口都留空时按发件邮箱域名识别；内置支持Gmai
 | `TZ` | `Asia/Shanghai` | 部署时区 |
 | `TIMEZONE` | 可选 | 程序优先读取的时区覆盖；设置时须与 `TZ` 一致 |
 | `CRAWLER_MINUTE` | `5` | 每小时采集分钟，0～59 |
-| `MORNING_PUSH_TIME` | `07:00` | 早间推送 |
-| `NOON_PUSH_TIME` | `12:00` | 午间推送 |
-| `EVENING_PUSH_TIME` | `18:00` | 傍晚推送 |
-| `DAILY_SUMMARY_TIME` | `22:00` | 全天汇总 |
+| `PUSH_SLOTS` | `07:00:current,12:00:current,21:00:daily` | 推送槽位列表：逗号分隔 `HH:MM:current`（当前热榜）或 `HH:MM:daily`（全天汇总），支持非整点；任意两档须位于不同小时；留空表示仅采集不推送 |
 | `WEEKLY_WEEKDAY` | `6` | 周报星期：0=周一，6=周日 |
 | `WEEKLY_HOUR` / `WEEKLY_MINUTE` | `12` / `30` | 周报时、分 |
 | `PLATFORMS_API_URL` | 留空沿用YAML | 热榜主接口 |
 | `PLATFORMS_API_FALLBACK_URLS` | 留空沿用YAML | 多个备用接口用英文逗号分隔 |
 | `CONFIG_PATH` | `config/config.yaml` | 日报及配置加载的可选配置路径；当前周报固定读取仓库 `config/config.yaml` |
 
-推送时刻是窗口起点，持续到该小时 `:59`；四档推送须位于不同小时。非推送整点只采集入库，不调用筛选/分析模型或生成邮件。实际时间以已安装timer或Docker调度配置为准。
+每个推送槽位从设定时刻开启，持续到该小时 `:59` 并开启每日一次去重；任意两档须位于不同小时。非推送整点只采集入库，不调用筛选/分析模型或生成邮件。实际时间以已安装timer或Docker调度配置为准。
 
 ### 存储与R2/S3变量
 

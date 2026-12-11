@@ -11,8 +11,14 @@ import stat
 from pathlib import Path
 from typing import Dict, Any, Optional
 
-import yaml
-
+from trendradar.core.push_slots import (
+    DEFAULT_PUSH_SLOTS,
+    DeliveryWindowError,
+    parse_push_slots,
+    resolve_config_path,
+    validate_effective_schedule,
+    validate_schedule_section,
+)
 from trendradar.ai_config import ModelRegistry, load_yaml_config
 from trendradar.utils.time import DEFAULT_TIMEZONE
 
@@ -173,60 +179,29 @@ def _load_notification_config(config_data: Dict) -> Dict:
 
 
 def _load_schedule_config(config_data: Dict) -> Dict:
-    """
-    加载统一调度配置
+    """加载统一调度配置（config.yaml 的 schedule.push_slots，可由环境变量 PUSH_SLOTS 覆盖）。"""
+    yaml_enabled, yaml_slots = validate_schedule_section(config_data.get("schedule"))
 
-    从 config.yaml 的 schedule 段读取，支持环境变量覆盖。
-    """
-    schedule = config_data.get("schedule", {})
-
-    # 环境变量覆盖
     enabled_env = _get_env_bool("SCHEDULE_ENABLED")
-    preset_env = _get_env_str("SCHEDULE_PRESET")
+    enabled = enabled_env if enabled_env is not None else yaml_enabled
 
-    enabled = enabled_env if enabled_env is not None else schedule.get("enabled", False)
-    preset = preset_env or schedule.get("preset", "always_on")
+    explicit_env_slots = "PUSH_SLOTS" in os.environ
+    if explicit_env_slots:
+        slots = parse_push_slots(os.environ["PUSH_SLOTS"])
+        explicit_empty = not slots
+    elif yaml_slots is not None:
+        slots = yaml_slots
+        explicit_empty = not slots
+    else:
+        slots = parse_push_slots(DEFAULT_PUSH_SLOTS)
+        explicit_empty = False
+
+    validate_effective_schedule(enabled, slots, explicit_empty=explicit_empty)
 
     return {
         "enabled": enabled,
-        "preset": preset,
+        "push_slots": slots,
     }
-
-
-def _load_timeline_data(config_dir: str = "config") -> Dict:
-    """
-    加载 timeline.yaml
-
-    Args:
-        config_dir: 配置目录路径
-
-    Returns:
-        timeline.yaml 的完整数据，找不到时返回空模板
-    """
-    timeline_path = Path(config_dir) / "timeline.yaml"
-    if not timeline_path.exists():
-        print(f"[调度] timeline.yaml 未找到: {timeline_path}，使用空模板")
-        return {
-            "presets": {},
-            "custom": {
-                "default": {
-                    "collect": True,
-                    "analyze": False,
-                    "push": False,
-                    "report_mode": "current",
-                    "once": {"analyze": False, "push": False},
-                },
-                "periods": {},
-                "day_plans": {"all_day": {"periods": []}},
-                "week_map": {i: "all_day" for i in range(1, 8)},
-            },
-        }
-
-    with open(timeline_path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
-
-    print(f"[调度] timeline.yaml 加载成功: {timeline_path}")
-    return data or {}
 
 
 def _load_weight_config(config_data: Dict) -> Dict:
@@ -329,7 +304,7 @@ def _load_display_config(config_data: Dict) -> Dict:
 def load_ai_tasks(config_path: Optional[str] = None, *, task_names=("daily_analysis",),
                   model_overrides=None) -> Dict[str, Dict]:
     """Read one registry snapshot and only the credentials used by requested tasks."""
-    path = Path(config_path or os.environ.get("CONFIG_PATH", "config/config.yaml"))
+    path = Path(resolve_config_path(config_path))
     data = load_yaml_config(path.read_text(encoding="utf-8"))
     registry = ModelRegistry(data, os.environ)
     overrides = model_overrides or {}
@@ -450,8 +425,7 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     Raises:
         FileNotFoundError: 配置文件不存在
     """
-    if config_path is None:
-        config_path = os.environ.get("CONFIG_PATH", "config/config.yaml")
+    config_path = resolve_config_path(config_path)
 
     if not Path(config_path).exists():
         raise FileNotFoundError(f"配置文件 {config_path} 不存在")
@@ -477,9 +451,6 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
 
     # 统一调度配置
     config["SCHEDULE"] = _load_schedule_config(config_data)
-    config["_TIMELINE_DATA"] = _load_timeline_data(
-        str(Path(config_path).parent) if config_path else "config"
-    )
 
     # 权重配置
     config["WEIGHT_CONFIG"] = _load_weight_config(config_data)

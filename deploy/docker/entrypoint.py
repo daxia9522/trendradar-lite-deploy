@@ -23,6 +23,7 @@ from deploy.docker.runtime_config import RuntimeConfigError, load_runtime_config
 
 DAILY_OPTIONS = ("--force-run", "--show-schedule", "--doctor", "--test-notification")
 WEEKLY_OPTIONS = ("--start", "--end", "--to", "--subject", "--model-id")
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WEEKLY_SCRIPT = "weekly_report/weekly_ai_report_email.py"
 USAGE = "Usage: entrypoint.py [schedule|config-check|doctor|current|force-run|weekly|show-schedule|test-notification] [options]"
 
@@ -96,6 +97,7 @@ def main(argv: list[str] | None = None, base_env: Mapping[str, str] | None = Non
         if command == "schedule":
             from deploy.docker.scheduler import main as schedule_main
             return schedule_main(base_env=base)
+        os.chdir(PROJECT_ROOT)
         os.execve(sys.executable, command, dict(snapshot.env))
         return 0  # Reached only by a mocked execve in unit tests.
     except RuntimeConfigError as error:

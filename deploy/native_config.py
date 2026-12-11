@@ -9,15 +9,19 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+_DEPLOY_DIR = str(Path(__file__).resolve().parent)
+if _DEPLOY_DIR not in sys.path:
+    sys.path.insert(0, _DEPLOY_DIR)
 from envfile import ConfigError, EnvDocument, atomic_write, private_backup, snapshot
 
 SCHEDULE_KEYS = {
-    "TZ", "TIMEZONE", "CRAWLER_MINUTE", "MORNING_PUSH_TIME", "NOON_PUSH_TIME",
-    "EVENING_PUSH_TIME", "DAILY_SUMMARY_TIME", "WEEKLY_WEEKDAY", "WEEKLY_HOUR", "WEEKLY_MINUTE",
+    "TZ", "TIMEZONE", "CRAWLER_MINUTE", "PUSH_SLOTS",
+    "WEEKLY_WEEKDAY", "WEEKLY_HOUR", "WEEKLY_MINUTE",
 }
 TIMER_NAMES = ("trendradar-lite.timer", "trendradar-weekly.timer")
 COMMAND_TIMEOUT = 10
@@ -302,28 +306,50 @@ class NativeApplication:
         self.runner = runner
         self.schedule = NativeSchedule(self.app_dir, self.unit_dir, self.document.values)
 
-    def save(self, values: dict[str, str], normalize: bool = False) -> str:
+    def save(
+        self,
+        values: dict[str, str],
+        normalize: bool = False,
+        *,
+        remove: tuple[str, ...] | set[str] | list[str] = (),
+    ) -> str:
         from ai_settings import retired_ai_errors
         # A general save must not erase or carry forward old connection secrets.
         # Existing populated legacy fields require an explicit manual migration.
         errors = retired_ai_errors(self.document.values) or retired_ai_errors(values)
         if errors:
             raise ConfigError("\n".join(errors))
-        values = dict(self.document.values, **values)
+        removed_keys = tuple(dict.fromkeys(remove))
+        merged = dict(self.document.values)
+        merged.update(values)
+        for key in removed_keys:
+            merged.pop(key, None)
+        values = merged
         from configure import validate_app_booleans
         errors = validate_app_booleans(values)
         if errors:
             raise ConfigError("\n".join(errors))
         if normalize:
             for key, suggestion in self.schedule.suggested.items():
-                if key not in values or (not values[key] and not self.document.values.get(key)):
+                if key == "PUSH_SLOTS":
+                    continue  # Never materialize an unset PUSH_SLOTS into env; unset means inherit YAML.
+                elif key not in values or (not values[key] and not self.document.values.get(key)):
                     values[key] = suggestion
-        changed_schedule = any(values.get(key, "") != self.document.values.get(key, "") for key in SCHEDULE_KEYS)
+        from native_schedule import ScheduleError
+        try:
+            self.schedule.check_conflict(values)
+        except ScheduleError as error:
+            raise ConfigError(str(error)) from None
+        changed_schedule = any(
+            ((key in values) != (key in self.document.values) or values.get(key, "") != self.document.values.get(key, ""))
+            if key == "PUSH_SLOTS"
+            else values.get(key, "") != self.document.values.get(key, "")
+            for key in SCHEDULE_KEYS
+        )
         changes = {}
         if changed_schedule or normalize:
             if values.get("TIMEZONE") and values.get("TIMEZONE") != values.get("TZ"):
                 raise ConfigError("TIMEZONE 与 TZ 冲突，请在时间菜单确认统一时区")
-            from native_schedule import ScheduleError
             try:
                 changes = self.schedule.prepare(values, normalize=normalize)
             except ScheduleError as error:
@@ -333,10 +359,10 @@ class NativeApplication:
                                        guard_paths=(self.unit_dir / name for name in TIMER_NAMES))
                        if changes and not self.install else None)
         self.document.check_unchanged()
-        written = self.document.render(values)
+        written = self.document.render(values, remove=removed_keys)
         saved = False
         try:
-            saved = self.document.save(values)
+            saved = self.document.save(values, remove=removed_keys)
             if transaction:
                 transaction.commit()
         except BaseException as error:

@@ -245,11 +245,9 @@ class AppContext:
         """创建调度器（延迟初始化，单例）"""
         if self._scheduler is None:
             schedule_config = self.config.get("SCHEDULE", {})
-            timeline_data = self.config.get("_TIMELINE_DATA", {})
 
             self._scheduler = Scheduler(
                 schedule_config=schedule_config,
-                timeline_data=timeline_data,
                 storage_backend=self.get_storage_manager(),
                 get_time_func=self.get_time,
                 fallback_report_mode=self.config.get("REPORT_MODE", "current"),

@@ -30,7 +30,8 @@ if __package__ in (None, ""):
 from deploy.docker.runtime_config import RuntimeConfigError, RuntimeSnapshot, _read_private_file, load_runtime_config
 from deploy.envfile import ConfigError, atomic_write
 
-STATE_PATH = Path("output/meta/docker-scheduler.json")
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+STATE_PATH = PROJECT_ROOT / "output" / "meta" / "docker-scheduler.json"
 POLL_SECONDS = 20
 PARTIAL_EMAIL_EXIT_CODE = 6
 STOP = False
@@ -223,7 +224,7 @@ class Scheduler:
             return False
         print(f"[scheduler] starting {name}: {marker}", flush=True)
         try:
-            process = subprocess.Popen(command, env=dict(env))
+            process = subprocess.Popen(command, env=dict(env), cwd=str(PROJECT_ROOT))
         except OSError:
             print(f"[scheduler] {name} could not start; it remains eligible for retry", flush=True)
             return False

@@ -22,6 +22,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from trendradar.ai.client import AIClient
 from trendradar.context import AppContext
 from trendradar.core.loader import load_ai_tasks, load_config
+from trendradar.core.push_slots import DeliveryWindowError
 from trendradar.utils.time import DEFAULT_TIMEZONE
 from trendradar.notification import NotificationDispatcher
 from trendradar.report.weekly import render_weekly_html
@@ -90,6 +91,9 @@ def main() -> int:
             config = load_config(str(PROJECT_ROOT / "config" / "config.yaml"))
             manager = StorageManager.from_config(config, project_root=PROJECT_ROOT)
             reader = HistoryReader(PROJECT_ROOT, source=manager.get_day_source())
+        except DeliveryWindowError as exc:
+            print(f"周报配置错误，已中止: {exc}")
+            return HISTORY_READ_EXIT_CODE
         except Exception as exc:
             print(f"周报历史读取失败，已中止: {type(exc).__name__}")
             return HISTORY_READ_EXIT_CODE

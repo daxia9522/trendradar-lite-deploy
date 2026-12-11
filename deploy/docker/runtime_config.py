@@ -28,7 +28,15 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 # Use exactly the literal parser behind read_env / EnvDocument, on bytes from
 # our single securely opened descriptor (their path I/O would reopen the file).
 from deploy.envfile import ConfigError, _records
-from deploy.delivery_windows import DeliveryWindowError, delivery_times
+from deploy.delivery_windows import (
+    DEFAULT_PUSH_SLOTS,
+    DISABLED_EMPTY_SLOTS_ERROR,
+    DeliveryWindowError,
+    delivery_times,
+    load_yaml_schedule_defaults,
+    parse_push_slots,
+    validate_effective_schedule,
+)
 from deploy.ai_settings import (GROUP_KEY_FIELDS, GROUP_KEY_FILE_FIELDS, GROUP_ENDPOINT_FIELDS, LEGACY_AI_ERROR,
                                retired_ai_errors)
 
@@ -50,7 +58,7 @@ APP_KEYS = frozenset({
     "TZ", "TIMEZONE", "DEBUG", "CONFIG_PATH", "FREQUENCY_WORDS_PATH",
     "SORT_BY_POSITION_FIRST", "MAX_NEWS_PER_KEYWORD", "LOCAL_RETENTION_DAYS",
     "REMOTE_RETENTION_DAYS", "PULL_ENABLED", "PULL_DAYS", "CRAWLER_MINUTE",
-    "MORNING_PUSH_TIME", "NOON_PUSH_TIME", "EVENING_PUSH_TIME", "DAILY_SUMMARY_TIME",
+    "PUSH_SLOTS",
     "WEEKLY_WEEKDAY", "WEEKLY_HOUR", "WEEKLY_MINUTE", "DOCKER_CONTAINER",
 })
 ERRORS = {
@@ -66,7 +74,9 @@ ERRORS = {
     "unsupported": "runtime configuration contains an unsupported environment key",
     "locked": "runtime configuration cannot change Docker/local storage identity",
     "schedule": "runtime configuration contains invalid schedule settings",
-    "delivery_overlap": "delivery windows must use different hours; each ends at HH:59",
+    "delivery_overlap": "delivery slots must use different hours; each window ends at HH:59",
+    "disabled_empty_slots": DISABLED_EMPTY_SLOTS_ERROR,
+    "invalid_schedule_enabled": "SCHEDULE_ENABLED must be true/false/1/0 or empty",
     "value": "runtime configuration contains an invalid application setting",
     "retired_ai": LEGACY_AI_ERROR,
 }
@@ -85,7 +95,7 @@ def detect_format(content: bytes) -> str:
     return "docker" if content.startswith(DOCKER_MARKER) else "linux"
 
 
-def parse_runtime_env(content: bytes) -> dict[str, str]:
+def parse_runtime_env(content: bytes, *, config_root: Path | None = None) -> dict[str, str]:
     # This is the common final-byte contract for both menu save and runtime
     # reads. Count bytes (including comments), not decoded text or assignments.
     if len(content) > MAX_ENV_BYTES:
@@ -97,7 +107,7 @@ def parse_runtime_env(content: bytes) -> dict[str, str]:
     values = {key: value for _, key, value in records if key is not None}
     if not values:
         raise RuntimeConfigError("empty")
-    validate_runtime_values(values)
+    validate_runtime_values(values, config_root=config_root)
     return values
 
 
@@ -177,13 +187,30 @@ def is_application_key(key: str) -> bool:
 
 
 def _integer(values: Mapping[str, str], key: str, default: int, low: int, high: int) -> int:
-    try:
-        value = int(values.get(key) or str(default))
-        if not low <= value <= high:
-            raise ValueError
-        return value
-    except (ValueError, TypeError):
-        raise RuntimeConfigError("schedule") from None
+    raw = values.get(key)
+    if raw is None or raw == "":
+        return default
+    if not isinstance(raw, str):
+        raise RuntimeConfigError("schedule")
+    stripped = raw.strip()
+    if not re.fullmatch(r"[0-9]{1,9}", stripped, re.ASCII):
+        raise RuntimeConfigError("schedule")
+    value = int(stripped)
+    if not low <= value <= high:
+        raise RuntimeConfigError("schedule")
+    return value
+
+
+def _validate_ascii_int(raw: str, low: int, high: int, error_code: str) -> None:
+    if not raw:
+        return
+    if not isinstance(raw, str):
+        raise RuntimeConfigError(error_code)
+    stripped = raw.strip()
+    if not re.fullmatch(r"[0-9]{1,9}", stripped, re.ASCII):
+        raise RuntimeConfigError(error_code)
+    if not low <= int(stripped) <= high:
+        raise RuntimeConfigError(error_code)
 
 
 @dataclass(frozen=True)
@@ -204,8 +231,69 @@ class ScheduleSettings:
                 self.weekly_weekday, self.weekly_hour, self.weekly_minute)
 
 
-def schedule_settings(values: Mapping[str, str]) -> ScheduleSettings:
-    tz = values.get("TIMEZONE") or values.get("TZ") or "Asia/Shanghai"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _resolve_yaml_defaults(
+    values: Mapping[str, str],
+    *,
+    config_root: Path | None = None,
+) -> tuple[str, bool, tuple[str, ...], bool]:
+    """Read (tz, enabled, default_slot_strings, explicit_yaml_slots) from CONFIG_PATH or config/config.yaml."""
+    root = PROJECT_ROOT if config_root is None else Path(config_root)
+    default_config = root / "config" / "config.yaml"
+    # Weekly report always reads config/config.yaml; setup must ensure it exists as a regular file.
+    if config_root is not None and not default_config.is_file():
+        raise RuntimeConfigError("schedule")
+    raw_path = str(values.get("CONFIG_PATH", "") or "").strip()
+    if not raw_path:
+        config_path = default_config
+    else:
+        candidate = Path(raw_path)
+        if candidate.is_absolute():
+            if config_root is not None:
+                # Map container runtime path (/app/...) into the mounted target project root.
+                try:
+                    rel = candidate.relative_to(PROJECT_ROOT)
+                except ValueError:
+                    raise RuntimeConfigError("schedule") from None
+                config_path = root / rel
+            else:
+                config_path = candidate
+        else:
+            config_path = root / candidate
+        if config_root is not None:
+            try:
+                resolved_root = root.resolve(strict=True)
+                resolved_cfg = config_path.resolve(strict=True)
+                resolved_cfg.relative_to(resolved_root / "config")
+            except (OSError, ValueError):
+                raise RuntimeConfigError("schedule") from None
+    if not config_path.is_file():
+        raise RuntimeConfigError("schedule")
+    try:
+        tz, enabled, slots, explicit_yaml = load_yaml_schedule_defaults(config_path)
+    except (DeliveryWindowError, OSError, UnicodeError):
+        raise RuntimeConfigError("schedule") from None
+    return tz, enabled, tuple(slot.format() for slot in slots), explicit_yaml
+
+
+def _validate_app_booleans_runtime(values: Mapping[str, str]) -> None:
+    for key in ("AI_ANALYSIS_ENABLED", "AI_FILTER_ENABLED", "DEBUG", "SORT_BY_POSITION_FIRST", "SCHEDULE_ENABLED",
+                "STORAGE_TXT_ENABLED", "STORAGE_HTML_ENABLED", "PULL_ENABLED"):
+        # Match loader._get_env_bool without rewriting the literal environment:
+        # whitespace-only means YAML fallback, not an explicit false override.
+        if values.get(key, "").strip().lower() not in ("", "true", "false", "1", "0"):
+            raise RuntimeConfigError("invalid_schedule_enabled" if key == "SCHEDULE_ENABLED" else "value")
+
+
+def schedule_settings(
+    values: Mapping[str, str],
+    *,
+    config_root: Path | None = None,
+) -> ScheduleSettings:
+    yaml_tz, yaml_enabled, yaml_slots, explicit_yaml = _resolve_yaml_defaults(values, config_root=config_root)
+    tz = values.get("TIMEZONE") or values.get("TZ") or yaml_tz
     if values.get("TIMEZONE") and values.get("TZ") and values["TIMEZONE"] != values["TZ"]:
         raise RuntimeConfigError("schedule")
     try:
@@ -213,9 +301,22 @@ def schedule_settings(values: Mapping[str, str]) -> ScheduleSettings:
     except (ZoneInfoNotFoundError, ValueError, TypeError):
         raise RuntimeConfigError("schedule") from None
     try:
-        times = delivery_times(values)
+        times = delivery_times(values, default=yaml_slots)
     except DeliveryWindowError as exc:
         raise RuntimeConfigError("delivery_overlap" if exc.code == "overlap" else "schedule") from None
+    enabled_raw = str(values.get("SCHEDULE_ENABLED", "") or "").strip().lower()
+    if enabled_raw not in ("", "true", "false", "1", "0"):
+        raise RuntimeConfigError("value")
+    effective_enabled = (enabled_raw in ("true", "1")) if enabled_raw else yaml_enabled
+    explicit_empty = (not times) if "PUSH_SLOTS" in values else (explicit_yaml and not times)
+    try:
+        validate_effective_schedule(
+            effective_enabled,
+            parse_push_slots(values["PUSH_SLOTS"]) if "PUSH_SLOTS" in values else parse_push_slots(yaml_slots),
+            explicit_empty=explicit_empty,
+        )
+    except DeliveryWindowError as exc:
+        raise RuntimeConfigError("disabled_empty_slots" if exc.code == "disabled_empty_slots" else "schedule") from None
     return ScheduleSettings(
         timezone, _integer(values, "CRAWLER_MINUTE", 5, 0, 59), frozenset(times),
         _integer(values, "WEEKLY_WEEKDAY", 6, 0, 6),
@@ -226,7 +327,11 @@ def schedule_settings(values: Mapping[str, str]) -> ScheduleSettings:
     )
 
 
-def validate_runtime_values(values: Mapping[str, str]) -> None:
+def validate_runtime_values(
+    values: Mapping[str, str],
+    *,
+    config_root: Path | None = None,
+) -> None:
     """Validate without side effects; does not require AI or mail credentials."""
     if retired_ai_errors(values):
         raise RuntimeConfigError("retired_ai")
@@ -237,20 +342,11 @@ def validate_runtime_values(values: Mapping[str, str]) -> None:
             raise RuntimeConfigError("value")
     if values.get("DOCKER_CONTAINER", "true") != "true" or values.get("STORAGE_BACKEND", "local") != "local":
         raise RuntimeConfigError("locked")
-    schedule_settings(values)
-    for key in ("AI_ANALYSIS_ENABLED", "AI_FILTER_ENABLED", "DEBUG", "SORT_BY_POSITION_FIRST", "SCHEDULE_ENABLED",
-                "STORAGE_TXT_ENABLED", "STORAGE_HTML_ENABLED", "PULL_ENABLED"):
-        # Match loader._get_env_bool without rewriting the literal environment:
-        # whitespace-only means YAML fallback, not an explicit false override.
-        if values.get(key, "").strip().lower() not in ("", "true", "false", "1", "0"):
-            raise RuntimeConfigError("value")
+    _validate_app_booleans_runtime(values)
+    schedule_settings(values, config_root=config_root)
     for key, low, high in (("EMAIL_SMTP_PORT", 1, 65535),):
         if values.get(key):
-            try:
-                if not low <= int(values[key]) <= high:
-                    raise ValueError
-            except ValueError:
-                raise RuntimeConfigError("value") from None
+            _validate_ascii_int(values[key], low, high, "value")
 
 
 @dataclass(frozen=True)
@@ -272,14 +368,17 @@ def load_runtime_config(base_env: Mapping[str, str] | None = None) -> RuntimeSna
         values = read_runtime_env(base[RUNTIME_ENV_KEY])
         environment = {key: value for key, value in base.items() if key in BASE_ENV_KEYS}
         environment.update(values)
-        # A TIMEZONE-only file must not conflict with an image default TZ.
-        environment.setdefault("TZ", values.get("TIMEZONE") or "Asia/Shanghai")
         environment[RUNTIME_ENV_KEY] = base[RUNTIME_ENV_KEY]
     else:
         environment = base
     if retired_ai_errors(environment):
         raise RuntimeConfigError("retired_ai")
-    # Resolve business schedules without changing historical env-only semantics.
+    _validate_app_booleans_runtime(environment)
+    if environment.get("EMAIL_SMTP_PORT"):
+        _validate_ascii_int(environment["EMAIL_SMTP_PORT"], 1, 65535, "value")
+    # Resolve business schedules (including YAML timezone) before defaulting TZ.
     settings = schedule_settings(environment)
+    if external:
+        environment.setdefault("TZ", environment.get("TIMEZONE") or settings.timezone.key)
     environment.update(DOCKER_CONTAINER="true", STORAGE_BACKEND="local")
     return RuntimeSnapshot(MappingProxyType(environment), settings, external)

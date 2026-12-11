@@ -33,7 +33,7 @@ RUN mkdir -p /app/output \
 USER trendradar
 
 HEALTHCHECK --interval=5m --timeout=30s --start-period=30s --retries=3 \
-  CMD python deploy/docker/entrypoint.py doctor >/dev/null || exit 1
+  CMD python /app/deploy/docker/entrypoint.py doctor >/dev/null || exit 1
 
-ENTRYPOINT ["python", "deploy/docker/entrypoint.py"]
+ENTRYPOINT ["python", "/app/deploy/docker/entrypoint.py"]
 CMD ["schedule"]

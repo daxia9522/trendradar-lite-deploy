@@ -155,8 +155,9 @@ class DailyRunner:
             if action == "push":
                 already_executed = self._publication_beacon().load().get("window") == self._publication_window(schedule)
             else:
+                date_str = (schedule.business_date if schedule and schedule.business_date else None) or self.ctx.format_date()
                 already_executed = self.ctx.create_scheduler().already_executed(
-                    schedule.period_key, action, self.ctx.format_date())
+                    schedule.period_key, action, date_str)
             period = schedule.period_name or schedule.period_key
             if already_executed:
                 if policy.manual_force:
@@ -222,7 +223,7 @@ class DailyRunner:
                 # 记录 AI 分析
                 if schedule.once_analyze and schedule.period_key:
                     scheduler = self.ctx.create_scheduler()
-                    date_str = self.ctx.format_date()
+                    date_str = schedule.business_date or self.ctx.format_date()
                     scheduler.record_execution(schedule.period_key, "analyze", date_str)
             else:
                 print(f"[AI] 分析失败: {result.error}")
@@ -271,7 +272,9 @@ class DailyRunner:
         period = (schedule.period_key if schedule else None) or "scheduled"
         if schedule and not schedule.once_push:
             period += ":" + now.strftime("%H-%M")
-        date = captured_at[:10] if captured_at else now.date().isoformat()
+        date = (schedule.business_date if schedule and schedule.business_date else None) or (
+            captured_at[:10] if captured_at else now.date().isoformat()
+        )
         return date + ":" + period
 
     def _initialize_and_check_config(self) -> bool:
@@ -327,12 +330,14 @@ class DailyRunner:
             save_rss_data=lambda data: self.storage_manager.save_rss_data(data),
         )
 
-    def _process_rss_data_by_mode(self, capture, keywords, *, defer_grouping=False) -> RSSResult:
+    def _process_rss_data_by_mode(
+        self, capture, keywords, *, defer_grouping=False, business_date: Optional[str] = None,
+    ) -> RSSResult:
         return rss.prepare_rss_input(
             capture, mode=self.report_mode, config=self.ctx.config, keywords=keywords,
             convert_items=self._convert_rss_items_to_list,
             timezone=self.ctx.timezone, rank_threshold=self.rank_threshold,
-            defer_grouping=defer_grouping,
+            defer_grouping=defer_grouping, business_date=business_date,
         )
 
     def _convert_rss_items_to_list(
@@ -355,7 +360,9 @@ class DailyRunner:
             title_info=title_info, rss_items=rss_items,
         )
 
-    def prepare_report(self, crawl: CrawlResult, rss_collection: RSSCollection) -> PreparedReportInput:
+    def prepare_report(
+        self, crawl: CrawlResult, rss_collection: RSSCollection, schedule: ResolvedSchedule = None,
+    ) -> PreparedReportInput:
         """冻结来源数据，确定本轮标题归类。"""
         feed_ids = [feed["id"] for feed in self.ctx.rss_feeds
                     if feed.get("enabled", True)] if self.ctx.rss_enabled else []
@@ -368,8 +375,11 @@ class DailyRunner:
         filter_enabled = self.ctx.config.get("AI_FILTER", {}).get("ENABLED", False)
         keywords = (KeywordRules([], [], []) if filter_enabled else
                     KeywordRules(*deepcopy(self.ctx.load_frequency_words(self.frequency_file))))
-        hotlist = inputs.prepare_captured_hotlist(frozen, self.report_mode)
-        rss_result = self._process_rss_data_by_mode(frozen, keywords, defer_grouping=True)
+        business_date = schedule.business_date if schedule and schedule.business_date else None
+        hotlist = inputs.prepare_captured_hotlist(frozen, self.report_mode, business_date=business_date)
+        rss_result = self._process_rss_data_by_mode(
+            frozen, keywords, defer_grouping=True, business_date=business_date,
+        )
         from .filtering import candidate_titles, keyword_groups
         titles = candidate_titles(hotlist, rss_result, mode=self.report_mode,
                                   include_rss=self.ctx.config.get("DISPLAY", {}).get("REGIONS", {}).get("RSS", True))
@@ -443,7 +453,7 @@ class DailyRunner:
         *, notify=False,
     ) -> Optional[str]:
         """Analyze and render one captured input."""
-        prepared = self.prepare_report(crawl, rss_result)
+        prepared = self.prepare_report(crawl, rss_result, schedule)
         artifacts = self.analyze_report(prepared, schedule)
         html_file = artifacts.html_file
         if html_file:

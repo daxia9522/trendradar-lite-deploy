@@ -5,9 +5,9 @@ from typing import Dict, List, Optional
 from .models import ModeInput
 
 
-def prepare_captured_hotlist(capture: Dict, mode: str) -> ModeInput:
-    """Keep today's main pool; interval items only extend the new section."""
-    today = capture["captured_at"][:10]
+def prepare_captured_hotlist(capture: Dict, mode: str, *, business_date: Optional[str] = None) -> ModeInput:
+    """Keep the business day's main pool; interval items only extend the new section."""
+    today = business_date or capture["captured_at"][:10]
     day = next((d for d in capture["sources"]["news"] if d["date"] == today), {})
     results, title_info = {}, {}
     for item in day.get("items", []):

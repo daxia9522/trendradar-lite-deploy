@@ -17,6 +17,7 @@ def prepare_rss_input(
     timezone: str,
     rank_threshold: int,
     defer_grouping: bool = False,
+    business_date: str | None = None,
 ) -> RSSResult:
     """Prepare current/daily pools and interval novelty from the SAME capture."""
     from trendradar.storage.base import RSSItem
@@ -32,7 +33,7 @@ def prepare_rss_input(
             item["is_new"] = bool(aliases("rss", item) & new_keys)
         return converted
 
-    today = capture["captured_at"][:10]
+    today = business_date or capture["captured_at"][:10]
     today_source = next((day for day in capture["sources"]["rss"] if day["date"] == today), {})
     raw_rows = today_source.get("items", [])
     if mode == "current":

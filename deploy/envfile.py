@@ -222,9 +222,10 @@ class EnvDocument:
         if snapshot(self.path) != self.original:
             raise ConcurrentEdit("配置文件已被其他进程修改，未覆盖；请退出并重新打开")
 
-    def render(self, updates: dict[str, str]) -> bytes:
-        values = dict(self.values)
-        values.update(updates)
+    def render(self, updates: dict[str, str], *, remove: tuple[str, ...] | set[str] | list[str] = ()) -> bytes:
+        removed = set(remove)
+        values = {k: v for k, v in self.values.items() if k not in removed}
+        values.update({k: v for k, v in updates.items() if k not in removed})
         if not self.original:
             values.setdefault("STORAGE_BACKEND", "local")
         changed = {key for key in values if values[key] != self.values.get(key)}
@@ -236,6 +237,8 @@ class EnvDocument:
         lines = []
         emitted = set()
         for raw, key, _value in self.records:
+            if key in removed:
+                continue
             if key not in changed:
                 lines.append(raw)
             elif key not in emitted:
@@ -250,8 +253,8 @@ class EnvDocument:
             lines.insert(0, "# TrendRadar env format: docker\n")
         return "".join(lines).encode("utf-8")
 
-    def save(self, updates: dict[str, str]) -> bool:
-        content = self.render(updates)
+    def save(self, updates: dict[str, str], *, remove: tuple[str, ...] | set[str] | list[str] = ()) -> bool:
+        content = self.render(updates, remove=remove)
         self.check_unchanged()
         if self.original is not None and content == self.content:
             return False

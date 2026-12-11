@@ -61,7 +61,10 @@ notification:
 
 schedule:
   enabled: true
-  preset: custom
+  push_slots:
+    - "07:00:current"
+    - "12:00:current"
+    - "21:00:daily"
 
 rss:
   enabled: false

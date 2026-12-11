@@ -29,12 +29,12 @@ def application_key(key: str) -> bool:
             and is_application_key(key))
 
 
-def validate(values: dict[str, str], *, require_mail: bool = True) -> list[str]:
+def validate(values: dict[str, str], *, require_mail: bool = True, config_root: Path | None = None) -> list[str]:
     checked = dict(values)
     checked.setdefault("TZ", values.get("TIMEZONE") or "Asia/Shanghai")
     errors = shared.validate(checked, "docker") if require_mail else []
     try:
-        validate_runtime_values(values)
+        validate_runtime_values(values, config_root=config_root)
     except RuntimeConfigError as error:
         errors.append(str(error))
     return errors
@@ -54,8 +54,7 @@ PUBLIC_FIELDS = frozenset({
     "EMAIL_FROM", "EMAIL_TO", "EMAIL_SMTP_SERVER", "EMAIL_SMTP_PORT",
     "AI_ANALYSIS_ENABLED", "AI_FILTER_ENABLED",
     "PLATFORMS_API_URL", "PLATFORMS_API_FALLBACK_URLS", "TZ", "TIMEZONE",
-    "CRAWLER_MINUTE", "MORNING_PUSH_TIME", "NOON_PUSH_TIME", "EVENING_PUSH_TIME",
-    "DAILY_SUMMARY_TIME", "WEEKLY_WEEKDAY", "WEEKLY_HOUR", "WEEKLY_MINUTE", "WEEKLY_TIME",
+    "CRAWLER_MINUTE", "PUSH_SLOTS", "WEEKLY_WEEKDAY", "WEEKLY_HOUR", "WEEKLY_MINUTE", "WEEKLY_TIME",
     "S3_BUCKET_NAME", "S3_ENDPOINT_URL", "S3_REGION", "STORAGE_BACKEND",
     "DEBUG", "CONFIG_PATH", "FREQUENCY_WORDS_PATH", "SORT_BY_POSITION_FIRST",
     "MAX_NEWS_PER_KEYWORD", "LOCAL_RETENTION_DAYS", "REMOTE_RETENTION_DAYS",
@@ -96,6 +95,8 @@ def change_lines(before: dict[str, str], after: dict[str, str]) -> list[str]:
         if field_policy(key).sensitive:
             operation = "将清空" if not value else "将替换" if before.get(key) else "将新增"
             shown = f"{operation}（内容隐藏）"
+        elif key == "PUSH_SLOTS":
+            shown = f"{shared._display_field_in(key, before)} → {shared._display_field_in(key, after)}"
         else:
             shown = f"{display_value(key, before.get(key, ''))} → {display_value(key, value)}"
         lines.append(f"{key}: {shown}")
@@ -202,10 +203,16 @@ def legacy_values(path: Path) -> dict[str, str]:
     return values
 
 
-def validate_document(document: EnvDocument, values: dict[str, str]) -> None:
+def validate_document(
+    document: EnvDocument,
+    values: dict[str, str],
+    *,
+    remove: tuple[str, ...] = (),
+    config_root: Path | None = None,
+) -> None:
     """Check the exact bytes that will become authoritative, not just form fields."""
     try:
-        parse_runtime_env(document.render(values))
+        parse_runtime_env(document.render(values, remove=remove), config_root=config_root)
     except RuntimeConfigError as error:
         # runtime_config uses deploy.envfile; UI uses bare envfile. Do not rely
         # on those two import identities having the same ConfigError class.
@@ -249,19 +256,33 @@ class DockerApplication:
             if not self.values and defaults is not None:
                 self.values.update({key: value for key, value in read_env(defaults).items() if application_key(key)})
 
-    def save(self, values: dict[str, str]) -> str:
+    def _config_root(self) -> Path:
+        return self.output.parent.parent
+
+    def save(
+        self,
+        values: dict[str, str],
+        *,
+        remove: tuple[str, ...] | set[str] | list[str] = (),
+    ) -> str:
         errors = shared.retired_ai_errors(self.document.values)
         if errors:
             raise ConfigError("\n".join(errors))
-        errors = validate(values)
+        removed = tuple(dict.fromkeys(remove))
+        merged = dict(self.document.values)
+        merged.update(values)
+        for key in removed:
+            merged.pop(key, None)
+        config_root = self._config_root()
+        errors = validate(merged, config_root=config_root)
         if errors:
             raise ConfigError("\n".join(errors))
-        validate_document(self.document, values)
+        validate_document(self.document, merged, remove=removed, config_root=config_root)
         private_runtime(self.output, self.identity, apply=False)
         self.document.check_unchanged()
         if self.legacy_document is not None:
             backup_legacy(self.legacy_document, self.identity)
-        self.document.save(values)
+        self.document.save(merged, remove=removed)
         private_runtime(self.output, self.identity)
         if self.legacy_document is not None:
             secure_legacy(self.legacy_document.path, self.identity)
@@ -284,9 +305,14 @@ def configure_terminal(application: DockerApplication) -> bool:
                 if choice == "2":
                     print(shared.AI_SETUP_HELP, flush=True)
                 for index, key in enumerate(keys, 1):
-                    current = shared._native_value(key, values)
-                    pending = " [待保存]" if current != shared._native_value(key, before) else ""
-                    print(f"{index} {field_policy(key).label}: {display_value(key, current)}{pending}", flush=True)
+                    if key == "PUSH_SLOTS":
+                        pending = " [待保存]" if ((key in values) != (key in before) or values.get(key, "") != before.get(key, "")) else ""
+                        shown = shared._display_field_in(key, values)
+                    else:
+                        current = shared._native_value(key, values)
+                        pending = " [待保存]" if current != shared._native_value(key, before) else ""
+                        shown = display_value(key, current)
+                    print(f"{index} {field_policy(key).label}: {shown}{pending}", flush=True)
                 selection = input("字段编号（0 返回）: ").strip().lower()
                 if selection in ("0", "", "q"):
                     break
@@ -302,7 +328,7 @@ def configure_terminal(application: DockerApplication) -> bool:
             print("已取消，未保存修改；安装不会继续启动服务。", flush=True)
             return False
         elif choice == "s":
-            errors = validate(values)
+            errors = validate(values, config_root=application._config_root())
             if errors:
                 print("\n".join(errors), flush=True)
                 continue
@@ -310,7 +336,8 @@ def configure_terminal(application: DockerApplication) -> bool:
             if input("确认保存配置？[y/N]: ").strip().lower() != "y":
                 continue
             try:
-                print(application.save(values), flush=True)
+                removed = ("PUSH_SLOTS",) if ("PUSH_SLOTS" in before and "PUSH_SLOTS" not in values) else ()
+                print(application.save(values, remove=removed), flush=True)
             except (ConfigError, OSError) as error:
                 print(str(error) if isinstance(error, ConfigError) else "保存失败，请检查文件权限与私有备份。", flush=True)
                 continue
@@ -326,7 +353,10 @@ def render(values, errors=None, saved=False, *, before=None, secret_edits=None) 
     # fields that a future shared release adds without classifying as secret.
     public = {key: value if not field_policy(key).sensitive and not credential_url(key, value) else ""
               for key, value in values.items()}
-    errors = list(dict.fromkeys([*(errors or []), *shared.retired_ai_errors(values)]))
+    errors = list(dict.fromkeys([
+        *(errors or []),
+        *shared.retired_ai_errors(values),
+    ]))
     page = shared.render(public, errors, saved, "docker")
     for key, value in values.items():
         if credential_url(key, value):
@@ -413,10 +443,25 @@ def serve(application: DockerApplication, args) -> bool:
                 return
             submitted = dict(current)
             for key, *_ in shared._fields_for("docker"):
-                if key in ("WEEKLY_HOUR", "WEEKLY_MINUTE"):
+                if key in ("WEEKLY_HOUR", "WEEKLY_MINUTE", "PUSH_SLOTS"):
                     continue
                 if not field_policy(key).sensitive and key in form:
                     submitted[key] = form[key][0].strip()
+            if "PUSH_SLOTS" in form:
+                entered_slots = form["PUSH_SLOTS"][0].strip()
+                if entered_slots == ":inherit":
+                    submitted.pop("PUSH_SLOTS", None)
+                elif entered_slots == shared.CLEAR_SENTINEL:
+                    submitted["PUSH_SLOTS"] = ""
+                elif entered_slots:
+                    if not shared.validate_field("PUSH_SLOTS", entered_slots):
+                        submitted["PUSH_SLOTS"] = shared.format_push_slots(shared.parse_push_slots(entered_slots))
+                    else:
+                        submitted["PUSH_SLOTS"] = entered_slots
+                elif "PUSH_SLOTS" in current:
+                    submitted["PUSH_SLOTS"] = ""
+                else:
+                    submitted.pop("PUSH_SLOTS", None)
             # Redacted URLs/invalid switches keep their server-side draft on
             # blank submits; only a replacement or explicit sentinel clears it.
             for key in (*CREDENTIAL_URL_FIELDS, *shared.BOOLEAN_KEYS):
@@ -439,7 +484,7 @@ def serve(application: DockerApplication, args) -> bool:
                     submitted[key] = value
                     secret_edits[key] = "replace"
             weekly = form.get("WEEKLY_TIME", [""])[0].strip()
-            errors = shared.validate_field("MORNING_PUSH_TIME", weekly)
+            errors = shared.validate_field("WEEKLY_TIME", weekly)
             if not errors:
                 parts = weekly.split(":") if weekly else ("", "")
                 submitted["WEEKLY_HOUR"], submitted["WEEKLY_MINUTE"] = (str(int(v)) if v else "" for v in parts)
@@ -447,7 +492,7 @@ def serve(application: DockerApplication, args) -> bool:
             # any validation/save branch so a blank retry never restores an old
             # credential. It is never written to disk without a valid save.
             current = submitted
-            errors.extend(validate(submitted))
+            errors.extend(validate(submitted, config_root=application._config_root()))
             if errors:
                 self.send_page(render(current, errors, before=before, secret_edits=secret_edits), 400)
                 return
@@ -458,7 +503,8 @@ def serve(application: DockerApplication, args) -> bool:
                 self.send_page(render(current, before=before, secret_edits=secret_edits).replace('<form method="post">', notice + '<form method="post">'))
                 return
             try:
-                application.save(submitted)
+                removed = ("PUSH_SLOTS",) if ("PUSH_SLOTS" in before and "PUSH_SLOTS" not in submitted) else ()
+                application.save(submitted, remove=removed)
             except (ConfigError, OSError) as error:
                 message = str(error) if isinstance(error, ConfigError) else "保存失败，请检查权限与私有备份"
                 self.send_page(render(current, [message], before=before, secret_edits=secret_edits), 409)
