@@ -39,7 +39,7 @@ def prepare_rss_input(
     if mode == "current":
         raw_rows = [item for item in raw_rows if item["last_time"] == today_source.get("latest_time")]
     new_items = convert(capture["new_rss"])
-    raw_items = new_items if mode == "incremental" else convert(raw_rows)
+    raw_items = convert(raw_rows)
     prepared = RSSResult(None, None, raw_items, new_items)
     if defer_grouping:
         return prepared
@@ -67,7 +67,7 @@ def group_rss_input(prepared, *, mode, config, keywords, timezone, rank_threshol
 
     # An empty current pool must not discard off-list interval novelty.
     stats = count(raw_items) if raw_items else []
-    new_stats = count(new_items, quiet=True) if new_items and mode != "incremental" else []
+    new_stats = count(new_items, quiet=True) if new_items else []
     return RSSResult(stats, new_stats, raw_items, new_items)
 
 

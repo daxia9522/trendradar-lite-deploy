@@ -142,8 +142,7 @@ class RemoteStorageBackend(SQLiteStorageMixin, StorageBackend):
         self._db_connections: Dict[str, sqlite3.Connection] = {}
 
         # 批量模式：延迟上传，避免频繁上传同一文件
-        self._batch_mode = False
-        self._batch_dirty: set = set()  # 待上传的 (date, db_type) 集合
+        self._synced_local_days: set[tuple[str, str]] = set()  # 本轮已校验落盘并上传的 (db_type, date)
 
         print(f"[远程存储] 初始化完成，签名版本: {signature_version}")
 
@@ -153,7 +152,19 @@ class RemoteStorageBackend(SQLiteStorageMixin, StorageBackend):
 
     @property
     def supports_txt(self) -> bool:
-        return self.enable_txt
+        return False
+
+    def get_cached_snapshot_path(self, kind: str, date_str: str) -> Optional[Path]:
+        """若本轮已将指定日库完整写入并同步到远程，返回只读可复用的本地临时路径。"""
+        if (kind, date_str) not in self._synced_local_days:
+            return None
+        path = self.temp_dir / kind / f"{date_str}.db"
+        conn = getattr(self, "_db_connections", {}).get(str(path))
+        if conn is not None and conn.in_transaction:
+            return None
+        if not path.is_file() or Path(f"{path}-wal").exists() or Path(f"{path}-journal").exists():
+            return None
+        return path
 
     def _close_owned_client(self) -> None:
         """Close the client created by this backend once, never a borrowed one."""
@@ -300,39 +311,9 @@ class RemoteStorageBackend(SQLiteStorageMixin, StorageBackend):
             if partial_path is not None:
                 partial_path.unlink(missing_ok=True)
 
-    def begin_batch(self):
-        """开启批量模式：延迟上传，避免频繁上传同一文件"""
-        self._batch_mode = True
-
-    def flush(self) -> bool:
-        """上传脏数据库，成功项移除，失败项保留以便重试。"""
-        if not self._batch_dirty:
-            return True
-
-        pending = set(self._batch_dirty)
-        successful = set()
-        previous_batch_mode = self._batch_mode
-        self._batch_mode = False
-        try:
-            for date, db_type in pending:
-                if self._upload_sqlite(date, db_type):
-                    successful.add((date, db_type))
-        finally:
-            self._batch_mode = previous_batch_mode
-            self._batch_dirty.difference_update(successful)
-
-        return not self._batch_dirty
-
-    def end_batch(self) -> bool:
-        """结束批量模式并统一上传脏数据库。"""
-        self._batch_mode = False
-        return self.flush()
-
     def _upload_sqlite(self, date: Optional[str] = None, db_type: str = "news") -> bool:
         """
         上传本地 SQLite 文件到远程存储
-
-        批量模式下延迟上传，由 end_batch() 统一触发。
 
         Args:
             date: 日期字符串
@@ -341,11 +322,10 @@ class RemoteStorageBackend(SQLiteStorageMixin, StorageBackend):
         Returns:
             是否上传成功
         """
-        if self._batch_mode:
-            self._batch_dirty.add((date, db_type))
-            return True
-        local_path = self._get_local_db_path(date, db_type)
-        r2_key = self._get_remote_db_key(date, db_type)
+        date_folder = self._format_date_folder(date)
+        self._synced_local_days.discard((db_type, date_folder))
+        local_path = self._get_local_db_path(date_folder, db_type)
+        r2_key = self._get_remote_db_key(date_folder, db_type)
 
         if not local_path.exists():
             print("[远程存储] 本地文件不存在，无法上传")
@@ -395,13 +375,13 @@ class RemoteStorageBackend(SQLiteStorageMixin, StorageBackend):
             # 验证上传成功
             if self._check_object_exists(r2_key):
                 print("[远程存储] 上传验证成功")
+                self._synced_local_days.add((db_type, date_folder))
                 return True
             else:
                 print(f"[远程存储] 上传验证失败: 文件未在远程存储中找到")
                 return False
 
         except RemoteObjectCheckError as e:
-            # PUT 已完成，HEAD 故障只代表结果无法确认；flush 保留脏项以供重试。
             print(f"[远程存储] 上传结果无法确认: {_error_summary(e)}")
             return False
         except Exception as e:
@@ -453,6 +433,7 @@ class RemoteStorageBackend(SQLiteStorageMixin, StorageBackend):
 
         流程：下载现有数据库 → 插入/更新数据 → 上传回远程存储
         """
+        self._synced_local_days.discard(("news", self._format_date_folder(data.date)))
         # 查询已有记录数
         conn = self._get_connection(data.date)
         cursor = conn.cursor()
@@ -504,16 +485,13 @@ class RemoteStorageBackend(SQLiteStorageMixin, StorageBackend):
 
     def record_period_execution(self, date_str: str, period_key: str, action: str) -> bool:
         """记录时间段的 action 执行"""
+        self._synced_local_days.discard(("news", self._format_date_folder(date_str)))
         success = self._record_period_execution_impl(date_str, period_key, action)
 
         if success:
             now_str = self._get_configured_time().strftime("%Y-%m-%d %H:%M:%S")
             print(f"[远程存储] 时间段执行记录已保存: {period_key}/{action} at {now_str}")
 
-            # 批量模式下由调用方显式 flush；普通模式立即同步。
-            if self._batch_mode:
-                print("[远程存储] 时间段执行记录已加入待同步队列")
-                return True
             if self._upload_sqlite(date_str):
                 print(f"[远程存储] 时间段执行记录已同步到远程存储")
                 return True
@@ -533,6 +511,7 @@ class RemoteStorageBackend(SQLiteStorageMixin, StorageBackend):
 
         流程：下载现有数据库 → 插入/更新数据 → 上传回远程存储
         """
+        self._synced_local_days.discard(("rss", self._format_date_folder(data.date)))
         success, new_count, updated_count = self._save_rss_data_impl(data, "[远程存储]")
 
         if not success:
@@ -558,50 +537,8 @@ class RemoteStorageBackend(SQLiteStorageMixin, StorageBackend):
     # ========================================
 
     def save_txt_snapshot(self, data: NewsData) -> Optional[str]:
-        """保存 TXT 快照（远程存储模式下默认不支持）"""
-        if not self.enable_txt:
-            return None
-
-        # 如果启用，保存到本地临时目录
-        try:
-            date_folder = self._format_date_folder(data.date)
-            txt_dir = self.temp_dir / date_folder / "txt"
-            txt_dir.mkdir(parents=True, exist_ok=True)
-
-            file_path = txt_dir / f"{data.crawl_time}.txt"
-
-            with open(file_path, "w", encoding="utf-8") as f:
-                for source_id, news_list in data.items.items():
-                    source_name = data.id_to_name.get(source_id, source_id)
-
-                    if source_name and source_name != source_id:
-                        f.write(f"{source_id} | {source_name}\n")
-                    else:
-                        f.write(f"{source_id}\n")
-
-                    sorted_news = sorted(news_list, key=lambda x: x.rank)
-
-                    for item in sorted_news:
-                        line = f"{item.rank}. {item.title}"
-                        if item.url:
-                            line += f" [URL:{item.url}]"
-                        if item.mobile_url:
-                            line += f" [MOBILE:{item.mobile_url}]"
-                        f.write(line + "\n")
-
-                    f.write("\n")
-
-                if data.failed_ids:
-                    f.write("==== 以下ID请求失败 ====\n")
-                    for failed_id in data.failed_ids:
-                        f.write(f"{failed_id}\n")
-
-            print("[远程存储] TXT 快照已保存")
-            return str(file_path)
-
-        except Exception as e:
-            print(f"[远程存储] 保存 TXT 快照失败: {_error_summary(e)}")
-            return None
+        """远程存储模式下不落盘临时 TXT 快照。"""
+        return None
 
 
     # ========================================
@@ -613,6 +550,9 @@ class RemoteStorageBackend(SQLiteStorageMixin, StorageBackend):
         # 检查 Python 是否正在关闭
         if sys.meta_path is None:
             return
+
+        if hasattr(self, "_synced_local_days"):
+            self._synced_local_days.clear()
 
         # 关闭数据库连接
         db_connections = getattr(self, "_db_connections", {})
@@ -724,73 +664,3 @@ class RemoteStorageBackend(SQLiteStorageMixin, StorageBackend):
         except Exception:
             # Python 关闭时可能会出错，忽略即可
             pass
-
-    # ========================================
-    # 远程特有功能：数据拉取和列表
-    # ========================================
-
-    def pull_recent_days(self, days: int, local_data_dir: str = "output") -> int:
-        """
-        从远程拉取最近 N 天的数据到本地
-
-        Args:
-            days: 拉取天数
-            local_data_dir: 本地数据目录
-
-        Returns:
-            成功拉取的数据库文件数量
-        """
-        if days <= 0:
-            return 0
-
-        local_dir = Path(local_data_dir)
-        local_dir.mkdir(parents=True, exist_ok=True)
-
-        pulled_count = 0
-        now = self._get_configured_time()
-
-        print(f"[远程存储] 开始拉取最近 {days} 天的数据...")
-
-        for i in range(days):
-            date = now - timedelta(days=i)
-            date_str = date.strftime("%Y-%m-%d")
-
-            for db_type in ("news", "rss"):
-                local_db_path = local_dir / db_type / f"{date_str}.db"
-                if local_db_path.exists():
-                    print("[远程存储] 跳过（本地已存在）")
-                    continue
-
-                remote_key = self._get_remote_db_key(date_str, db_type)
-                partial_path = None
-                try:
-                    # 保持逐对象尽力拉取；HEAD 故障记为失败，而不是远程不存在。
-                    if not self._check_object_exists(remote_key):
-                        print("[远程存储] 跳过（远程不存在）")
-                        continue
-                    local_db_path.parent.mkdir(parents=True, exist_ok=True)
-                    response = self.s3_client.get_object(Bucket=self.bucket_name, Key=remote_key)
-                    with closing(response['Body']) as body:
-                        # 同目录唯一临时文件，失败清理不影响其他下载。
-                        with tempfile.NamedTemporaryFile(
-                            mode='wb', dir=local_db_path.parent,
-                            prefix=f".{local_db_path.name}.", suffix=".part", delete=False,
-                        ) as f:
-                            partial_path = Path(f.name)
-                            for chunk in body.iter_chunks(chunk_size=1024*1024):
-                                f.write(chunk)
-                    validate_sqlite_snapshot(partial_path)
-                    partial_path.replace(local_db_path)
-                    print("[远程存储] 已拉取数据库")
-                    pulled_count += 1
-                except Exception as e:
-                    print(f"[远程存储] 拉取失败: {_error_summary(e)}")
-                finally:
-                    if partial_path is not None:
-                        try:
-                            partial_path.unlink(missing_ok=True)
-                        except OSError as e:
-                            print(f"[远程存储] 临时文件清理失败: {_error_summary(e)}")
-
-        print(f"[远程存储] 拉取完成，共下载 {pulled_count} 个数据库文件")
-        return pulled_count

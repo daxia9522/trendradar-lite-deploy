@@ -71,7 +71,7 @@ def prepare_report_data(
 ) -> Dict:
     """将已归类的主榜和新增候选整理为展示数据。"""
     processed_new_titles = []
-    if mode != "incremental" and show_new_section and new_titles and id_to_name:
+    if show_new_section and new_titles and id_to_name:
         selected = _select_new_titles(new_titles, stats, id_to_name, new_items_options,
                                       rank_threshold, weight_config)
         print(f"[新增展示] {sum(len(titles) for titles in selected.values())} 条")
@@ -105,6 +105,7 @@ def prepare_report_data(
             "percentage": group.get("percentage", 0),
             "titles": [{
                 "title": item["title"],
+                "source_id": item.get("source_id", ""),
                 "source_name": item["source_name"],
                 "time_display": item["time_display"],
                 "count": item["count"],

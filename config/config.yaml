@@ -22,14 +22,18 @@ platforms:
       expected_domain: ifeng.com
     - id: cankaoxiaoxi
       name: 参考消息
+      ranked: false
     - id: zaobao
       name: 联合早报
+      ranked: false
     - id: cls-telegraph
       name: 财联社电报
       expected_domain: cls.cn
+      ranked: false
     - id: cls-depth
       name: 财联社深度
       expected_domain: cls.cn
+      ranked: false
     - id: weibo
       name: 微博
       expected_domain: weibo.com
@@ -42,12 +46,15 @@ platforms:
     - id: sputniknewscn
       name: 卫星通讯社
       expected_domain: sputniknews.cn
+      ranked: false
     - id: kaopu
       name: 靠谱新闻
       expected_domain: kaopu.news
+      ranked: false
     - id: cctv
       name: 央视网
       expected_domain: cctv.com
+      ranked: false
 
 report:
   mode: current
@@ -102,8 +109,8 @@ tasks:
   daily_analysis:
     timeout: 120
     retry:
-      normal_retries: 2
-      congestion_delays: [5, 8]
+      normal_retries: 1
+      congestion_delays: [6]
       timeout_retries: 0
     model_chain:
       - model_id: g4_hydrogen
@@ -111,7 +118,7 @@ tasks:
           reasoning_effort: low
       - model_id: g35_lite
         request_params:
-          reasoning_effort: low
+          reasoning_effort: medium
       - model_id: qwen_cf
         request_params:
           extra_body:
@@ -130,7 +137,7 @@ tasks:
           reasoning_effort: low
       - model_id: g35_lite
         request_params:
-          reasoning_effort: low
+          reasoning_effort: medium
       - model_id: qwen_cf
         request_params:
           extra_body:
@@ -149,7 +156,7 @@ tasks:
 # 独立六栏筛选；模型配置见 tasks.ai_filter。
 ai_filter:
   enabled: false
-  min_score: 0.7
+  min_score: 0.8
 
 ai_analysis:
   enabled: false
@@ -160,7 +167,7 @@ storage:
   backend: auto
   formats:
     sqlite: true
-    txt: true
+    txt: false
     html: true
   local:
     data_dir: output

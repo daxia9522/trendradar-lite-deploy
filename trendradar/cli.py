@@ -2,12 +2,43 @@
 """TrendRadar command-line interface and operational diagnostics."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+
+@contextmanager
+def _process_run_lock(lock_path: Path):
+    """非阻塞进程互斥锁，防止手动执行与定时任务并发写日库/R2。"""
+    if fcntl is None:
+        yield True
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError:
+            locked = False
+        yield locked
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 from trendradar.context import AppContext
@@ -118,21 +149,38 @@ def _run_doctor(config_path: Optional[str] = None) -> bool:
 
         # 5) AI 配置检查（按功能场景区分严重级别）
         ai_analysis_enabled = config.get("AI_ANALYSIS", {}).get("ENABLED", False)
+        ai_filter_enabled = config.get("AI_FILTER", {}).get("ENABLED", False)
         if ai_analysis_enabled:
             try:
                 from trendradar.ai.client import AIClient
                 ai_client = AIClient(config.get("AI", {}))
                 valid, message = ai_client.validate_config()
                 if valid:
-                    _record_doctor_result(results, "pass", "AI配置", f"模型: {config.get('AI', {}).get('MODEL', '')}")
+                    _record_doctor_result(results, "pass", "AI分析配置", f"模型: {config.get('AI', {}).get('MODEL', '')}")
                     for warning in ai_client.configuration_warnings():
-                        _record_doctor_result(results, "warn", "AI备用配置", warning)
+                        _record_doctor_result(results, "warn", "AI分析备用配置", warning)
                 else:
-                    _record_doctor_result(results, "fail", "AI配置", message)
+                    _record_doctor_result(results, "fail", "AI分析配置", message)
             except Exception as e:
-                _record_doctor_result(results, "fail", "AI配置", f"校验异常: {e}")
+                _record_doctor_result(results, "fail", "AI分析配置", f"校验异常: {e}")
         else:
-            _record_doctor_result(results, "warn", "AI配置", "未启用 AI 分析，跳过校验")
+            _record_doctor_result(results, "warn", "AI分析配置", "未启用 AI 分析，跳过校验")
+
+        if ai_filter_enabled:
+            try:
+                from trendradar.ai.client import AIClient
+                filter_client = AIClient(config.get("AI_FILTER", {}).get("CLIENT", {}))
+                valid, message = filter_client.validate_config()
+                if valid:
+                    _record_doctor_result(results, "pass", "AI筛选配置", f"模型: {filter_client.model}")
+                    for warning in filter_client.configuration_warnings():
+                        _record_doctor_result(results, "warn", "AI筛选备用配置", warning)
+                else:
+                    _record_doctor_result(results, "fail", "AI筛选配置", message)
+            except Exception as e:
+                _record_doctor_result(results, "fail", "AI筛选配置", f"校验异常: {e}")
+        else:
+            _record_doctor_result(results, "warn", "AI筛选配置", "未启用 AI 筛选，跳过校验")
 
         # 6) 存储配置检查
         try:
@@ -360,11 +408,17 @@ def main() -> int:
             return 0
 
         # 复用已加载的配置，避免重复加载
-        analyzer = DailyRunner(config=config)
+        data_dir = Path(config.get("STORAGE", {}).get("LOCAL", {}).get("DATA_DIR", "output"))
+        lock_path = data_dir / "meta" / ".run.lock"
+        with _process_run_lock(lock_path) as acquired:
+            if not acquired:
+                print(f"⚠️ 检测到另一个 TrendRadar 进程正在运行（锁文件: {lock_path}），本次跳过执行")
+                return 0
+            analyzer = DailyRunner(config=config)
 
-        # 获取 debug 配置
-        debug_mode = analyzer.ctx.config.get("DEBUG", False)
-        analyzer.run()
+            # 获取 debug 配置
+            debug_mode = analyzer.ctx.config.get("DEBUG", False)
+            analyzer.run()
         return 0
     except FileNotFoundError as e:
         print(f"❌ 配置文件错误: {e}")
@@ -426,18 +480,13 @@ def _handle_status_commands(config: Dict) -> bool:
             from trendradar.daily_flow.publication import PublicationBeacon
             biz_date = schedule.business_date or date_str
             print(f"\n🔁 一次性控制:")
-            if schedule.once_analyze:
-                already_analyzed = scheduler.already_executed(schedule.period_key, "analyze", biz_date)
-                print(f"  AI 分析:  仅一次 {'(今日已执行 ⚠️)' if already_analyzed else '(今日未执行 ✅)'}")
-            else:
-                print(f"  AI 分析:  不限次数")
             if schedule.once_push:
                 beacon = PublicationBeacon(ctx.get_storage_manager().data_dir)
                 expected_window = f"{biz_date}:{schedule.period_key}"
                 already_pushed = beacon.load().get("window") == expected_window
-                print(f"  推送通知: 仅一次 {'(今日已执行 ⚠️)' if already_pushed else '(今日未执行 ✅)'}")
+                print(f"  槽位推送（含AI分析）: 仅一次 {'(今日已发送 ⚠️)' if already_pushed else '(今日未发送 ✅)'}")
             else:
-                print(f"  推送通知: 不限次数")
+                print(f"  槽位推送（含AI分析）: 不限次数")
 
     except Exception as e:
         ok = False

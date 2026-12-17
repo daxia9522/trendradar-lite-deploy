@@ -19,7 +19,7 @@ from trendradar.storage.base import (
 from trendradar.storage.sqlite_mixin import SQLiteStorageMixin
 from trendradar.storage.local import LocalStorageBackend
 from trendradar.storage.manager import (
-    StorageBackendError, StorageManager, get_storage_manager, storage_manager_options,
+    StorageBackendError, StorageManager, storage_manager_options,
 )
 from trendradar.storage.day_snapshot import DaySnapshotError, DaySnapshotSource
 from trendradar.storage.history_reader import HistoryReader
@@ -50,7 +50,6 @@ __all__ = [
     # 管理器
     "StorageBackendError",
     "StorageManager",
-    "get_storage_manager",
     "storage_manager_options",
     "DaySnapshotError",
     "DaySnapshotSource",

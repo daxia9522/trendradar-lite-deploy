@@ -14,10 +14,6 @@ from trendradar.storage.day_snapshot import DaySnapshotSource
 from trendradar.utils.time import DEFAULT_TIMEZONE
 
 
-# 存储管理器单例
-_storage_manager: Optional["StorageManager"] = None
-
-
 class StorageBackendError(RuntimeError):
     """A required storage backend could not be selected or initialized."""
 
@@ -204,31 +200,6 @@ class StorageManager:
             self._day_source = DaySnapshotSource(backend)
         return self._day_source
 
-    def pull_from_remote(self) -> int:
-        """
-        从远程拉取数据到本地
-
-        Returns:
-            成功拉取的文件数量
-        """
-        if not self.pull_enabled or self.pull_days <= 0:
-            return 0
-
-        if not self._has_remote_config():
-            print("[存储管理器] 未配置远程存储，无法拉取")
-            return 0
-
-        # 创建远程后端（如果还没有）
-        if self._remote_backend is None:
-            self._remote_backend = self._create_remote_backend()
-
-        if self._remote_backend is None:
-            print("[存储管理器] 无法创建远程后端，拉取失败")
-            return 0
-
-        # 调用拉取方法
-        return self._remote_backend.pull_recent_days(self.pull_days, self.data_dir)
-
     def save_news_data(self, data: NewsData) -> bool:
         """保存新闻数据"""
         return self.get_backend().save_news_data(data)
@@ -290,65 +261,3 @@ class StorageManager:
     def record_period_execution(self, date_str: str, period_key: str, action: str) -> bool:
         """记录时间段的 action 执行"""
         return self.get_backend().record_period_execution(date_str, period_key, action)
-
-    # === AI 智能筛选存储操作 ===
-
-    def begin_batch(self):
-        """开启批量模式（远程后端延迟上传）"""
-        self.get_backend().begin_batch()
-
-    def end_batch(self):
-        """结束批量模式（统一上传脏数据库）"""
-        return self.get_backend().end_batch()
-
-    def flush(self) -> bool:
-        """同步批量模式下积累的变更，不结束批量模式。"""
-        return self.get_backend().flush()
-
-
-def get_storage_manager(
-    backend_type: str = "auto",
-    data_dir: str = "output",
-    enable_txt: bool = True,
-    remote_config: Optional[dict] = None,
-    local_retention_days: int = 0,
-    remote_retention_days: int = 0,
-    pull_enabled: bool = False,
-    pull_days: int = 0,
-    timezone: str = DEFAULT_TIMEZONE,
-    force_new: bool = False,
-) -> StorageManager:
-    """
-    获取存储管理器单例
-
-    Args:
-        backend_type: 存储后端类型
-        data_dir: 本地数据目录
-        enable_txt: 是否启用 TXT 快照
-        remote_config: 远程存储配置
-        local_retention_days: 本地数据保留天数（0 = 无限制）
-        remote_retention_days: 远程数据保留天数（0 = 无限制）
-        pull_enabled: 是否启用启动时自动拉取
-        pull_days: 拉取最近 N 天的数据
-        timezone: 时区配置
-        force_new: 是否强制创建新实例
-
-    Returns:
-        StorageManager 实例
-    """
-    global _storage_manager
-
-    if _storage_manager is None or force_new:
-        _storage_manager = StorageManager(
-            backend_type=backend_type,
-            data_dir=data_dir,
-            enable_txt=enable_txt,
-            remote_config=remote_config,
-            local_retention_days=local_retention_days,
-            remote_retention_days=remote_retention_days,
-            pull_enabled=pull_enabled,
-            pull_days=pull_days,
-            timezone=timezone,
-        )
-
-    return _storage_manager

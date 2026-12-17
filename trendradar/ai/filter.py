@@ -196,6 +196,9 @@ class AIFilter:
         """Each candidate has one whole-batch attempt budget, including invalid output."""
         messages = self._messages(titles)
         for candidate in self.client.candidates:
+            if getattr(candidate, "error", "") or not getattr(candidate, "api_key", ""):
+                print(f"[AI筛选] 跳过未就绪候选 {candidate.id}: {getattr(candidate, 'error', '') or '缺少凭据'}")
+                continue
             for attempt in range(1, self.retry["attempts_per_model"] + 1):
                 print(f"[AI筛选] 请求: model={candidate.model}, attempt={attempt}")
                 try:

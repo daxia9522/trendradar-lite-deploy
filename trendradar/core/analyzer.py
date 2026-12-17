@@ -101,7 +101,6 @@ def count_word_frequency(
     weight_config: Optional[Dict] = None,
     max_news_per_keyword: int = 0,
     sort_by_position_first: bool = False,
-    is_first_crawl_func: Optional[Callable[[], bool]] = None,
     convert_time_func: Optional[Callable[[str], str]] = None,
     quiet: bool = False,
     group_resolver: Optional[Callable[[str], Optional[str]]] = None,
@@ -117,12 +116,11 @@ def count_word_frequency(
         title_info: 标题统计信息（可选）
         rank_threshold: 排名阈值
         new_titles: 新增标题（可选）
-        mode: 报告模式 (daily/incremental/current)
+        mode: 报告模式 (daily/current)
         global_filters: 全局过滤词（可选）
         weight_config: 权重配置
         max_news_per_keyword: 每个关键词最大显示数量
         sort_by_position_first: 是否优先按配置位置排序
-        is_first_crawl_func: 检测是否是当天第一次爬取的函数
         convert_time_func: 时间格式转换函数
         quiet: 是否静默模式（不打印日志）
 
@@ -141,29 +139,14 @@ def count_word_frequency(
     if convert_time_func is None:
         convert_time_func = lambda x: x
 
-    # 默认首次爬取检测函数
-    if is_first_crawl_func is None:
-        is_first_crawl_func = lambda: True
-
     # 如果没有配置词组，创建一个包含所有新闻的虚拟词组
     if not word_groups:
         print("频率词配置为空，将显示所有新闻")
         word_groups = [{"required": [], "normal": [], "group_key": "全部新闻"}]
         filter_words = []  # 清空过滤词，显示所有新闻
 
-    is_first_today = is_first_crawl_func()
-
-    # 确定处理的数据源和新增标记逻辑
-    if mode == "incremental":
-        if is_first_today:
-            # 增量模式 + 当天第一次：处理所有新闻，都标记为新增
-            results_to_process = results
-            all_news_are_new = True
-        else:
-            # 增量模式 + 当天非第一次：只处理新增的新闻
-            results_to_process = new_titles if new_titles else {}
-            all_news_are_new = True
-    elif mode == "current":
+    # 确定处理的数据源
+    if mode == "current":
         # current 模式：只处理当前时间批次的新闻，但统计信息来自全部历史
         if title_info:
             latest_time = None
@@ -196,22 +179,12 @@ def count_word_frequency(
                 results_to_process = results
         else:
             results_to_process = results
-        all_news_are_new = False
     else:
         # 当日汇总模式：处理所有新闻
         results_to_process = results
-        all_news_are_new = False
-        total_input_news = sum(len(titles) for titles in results.values())
-        filter_status = (
-            "全部显示"
-            if len(word_groups) == 1 and word_groups[0]["group_key"] == "全部新闻"
-            else ("栏目筛选" if group_resolver is not None else "频率词过滤")
-        )
-        print(f"当日汇总模式：处理 {total_input_news} 条新闻，模式：{filter_status}")
 
     word_stats = {}
     total_titles = 0
-    matched_new_count = 0
 
     if title_info is None:
         title_info = {}
@@ -233,12 +206,6 @@ def count_word_frequency(
 
             if not matches_frequency_words:
                 continue
-
-            # 如果是增量模式或 current 模式第一次，统计匹配的新增新闻数量
-            if (mode == "incremental" and all_news_are_new) or (
-                mode == "current" and is_first_today
-            ):
-                matched_new_count += 1
 
             source_ranks = title_data.get("ranks", [])
             source_url = title_data.get("url", "")
@@ -289,27 +256,7 @@ def count_word_frequency(
                 mobile_url = source_mobile_url
                 rank_timeline = []
 
-                # 对于 current 模式，从历史统计信息中获取完整数据
-                if (
-                    mode == "current"
-                    and title_info
-                    and source_id in title_info
-                    and title in title_info[source_id]
-                ):
-                    info = title_info[source_id][title]
-                    first_time = info.get("first_time", "")
-                    last_time = info.get("last_time", "")
-                    count_info = info.get("count", 1)
-                    if "ranks" in info and info["ranks"]:
-                        ranks = info["ranks"]
-                    url = info.get("url", source_url)
-                    mobile_url = info.get("mobileUrl", source_mobile_url)
-                    rank_timeline = info.get("rank_timeline", [])
-                elif (
-                    title_info
-                    and source_id in title_info
-                    and title in title_info[source_id]
-                ):
+                if title_info and source_id in title_info and title in title_info[source_id]:
                     info = title_info[source_id][title]
                     first_time = info.get("first_time", "")
                     last_time = info.get("last_time", "")
@@ -328,18 +275,12 @@ def count_word_frequency(
                 source_name = id_to_name.get(source_id, source_id)
 
                 # 判断是否为新增
-                is_new = False
-                if all_news_are_new:
-                    # 增量模式下所有处理的新闻都是新增，或者当天第一次的所有新闻都是新增
-                    is_new = True
-                elif new_titles and source_id in new_titles:
-                    # 检查是否在新增列表中
-                    new_titles_for_source = new_titles[source_id]
-                    is_new = title in new_titles_for_source
+                is_new = bool(new_titles and source_id in new_titles and title in new_titles[source_id])
 
                 word_stats[group_key]["titles"][source_id].append(
                     {
                         "title": title,
+                        "source_id": source_id,
                         "source_name": source_name,
                         "first_time": first_time,
                         "last_time": last_time,
@@ -357,60 +298,17 @@ def count_word_frequency(
                 break
 
     # 最后统一打印汇总信息
-    if mode == "incremental":
-        if is_first_today:
-            total_input_news = sum(len(titles) for titles in results.values())
-            filter_status = (
-                "全部显示"
-                if len(word_groups) == 1 and word_groups[0]["group_key"] == "全部新闻"
-                else ("栏目筛选" if group_resolver is not None else "频率词匹配")
-            )
-            if not quiet:
-                print(
-                    f"增量模式：当天第一次爬取，{total_input_news} 条新闻中有 {matched_new_count} 条{filter_status}"
-                )
-        else:
-            if new_titles:
-                total_new_count = sum(len(titles) for titles in new_titles.values())
-                filter_status = (
-                    "全部显示"
-                    if len(word_groups) == 1
-                    and word_groups[0]["group_key"] == "全部新闻"
-                    else ("栏目筛选" if group_resolver is not None else "匹配频率词")
-                )
-                if not quiet:
-                    print(
-                        f"增量模式：{total_new_count} 条新增新闻中，有 {matched_new_count} 条{filter_status}"
-                    )
-                    if matched_new_count == 0 and len(word_groups) > 1:
-                        print("增量模式：没有新增新闻通过栏目筛选，将不会发送通知" if group_resolver is not None
-                              else "增量模式：没有新增新闻匹配频率词，将不会发送通知")
-            else:
-                if not quiet:
-                    print("增量模式：未检测到新增新闻")
-    elif mode == "current":
+    if mode == "current" and not quiet:
         total_input_news = sum(len(titles) for titles in results_to_process.values())
-        if is_first_today:
-            filter_status = (
-                "全部显示"
-                if len(word_groups) == 1 and word_groups[0]["group_key"] == "全部新闻"
-                else ("栏目筛选" if group_resolver is not None else "频率词匹配")
-            )
-            if not quiet:
-                print(
-                    f"当前榜单模式：当天第一次爬取，{total_input_news} 条当前榜单新闻中有 {matched_new_count} 条{filter_status}"
-                )
-        else:
-            matched_count = sum(stat["count"] for stat in word_stats.values())
-            filter_status = (
-                "全部显示"
-                if len(word_groups) == 1 and word_groups[0]["group_key"] == "全部新闻"
-                else ("栏目筛选" if group_resolver is not None else "频率词匹配")
-            )
-            if not quiet:
-                print(
-                    f"当前榜单模式：{total_input_news} 条当前榜单新闻中有 {matched_count} 条{filter_status}"
-                )
+        matched_count = sum(stat["count"] for stat in word_stats.values())
+        filter_status = (
+            "全部显示"
+            if len(word_groups) == 1 and word_groups[0]["group_key"] == "全部新闻"
+            else ("栏目筛选" if group_resolver is not None else "频率词匹配")
+        )
+        print(
+            f"当前榜单模式：{total_input_news} 条当前榜单新闻中有 {matched_count} 条{filter_status}"
+        )
 
     stats = []
     # 创建 group_key 到位置、最大数量、显示名称的映射
@@ -641,6 +539,7 @@ def count_rss_frequency(
 
                 title_data = {
                     "title": title,
+                    "feed_id": item.get("feed_id", ""),
                     "source_name": item.get("feed_name", item.get("feed_id", "RSS")),
                     "time_display": time_display,
                     "count": 1,  # RSS 条目通常只出现一次

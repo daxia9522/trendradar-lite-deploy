@@ -86,9 +86,11 @@ class AIClient:
         self.candidates = deepcopy(tuple(config.get('CANDIDATES', ())))
         self.timeout = config.get('TIMEOUT')
         self.retry = deepcopy(config.get('RETRY', {}))
-        self.model = self.candidates[0].model if self.candidates else ''
-        self.api_key = self.candidates[0].api_key if self.candidates else ''
-        self.api_base = self.candidates[0].api_base if self.candidates else ''
+        first_usable = next((c for c in self.candidates if isinstance(c, AICandidate) and not c.error and c.api_key), None)
+        primary = first_usable or (self.candidates[0] if self.candidates else None)
+        self.model = primary.model if primary else ''
+        self.api_key = primary.api_key if primary else ''
+        self.api_base = primary.api_base if primary else ''
         self.last_finish_reason = None
         self.last_model = None
         self.last_candidate_id = None
@@ -96,19 +98,30 @@ class AIClient:
     def validate_config(self) -> tuple[bool, str]:
         if not self.task_name or not self.candidates:
             return False, '缺少已解析的 AI 任务与候选模型'
+        usable = 0
+        first_error = ''
         for candidate in self.candidates:
             if not isinstance(candidate, AICandidate):
                 return False, '候选模型必须来自配置解析器'
-            if candidate.error or not candidate.api_key:
-                return False, candidate.error or f'模型 {candidate.id} 缺少凭据'
             try:
                 validate_request_params(candidate.request_params)
             except ValueError as exc:
                 return False, str(exc)
+            if candidate.error or not candidate.api_key:
+                if not first_error:
+                    first_error = candidate.error or f'模型 {candidate.id} 缺少凭据'
+                continue
+            usable += 1
+        if usable == 0:
+            return False, first_error or 'AI 任务没有可用候选模型'
         return True, ''
 
     def configuration_warnings(self) -> list[str]:
-        return [c.error for c in self.candidates if c.error]
+        warnings = []
+        for candidate in self.candidates:
+            if isinstance(candidate, AICandidate) and (candidate.error or not candidate.api_key):
+                warnings.append(f'候选 {candidate.id} 不可用（{candidate.error or "缺少凭据"}），运行时将跳过')
+        return warnings
 
     def call_once(self, candidate_id: str, messages: List[Dict[str, str]], *, timeout=None) -> str:
         """Call one member of this task's validated chain exactly once. No retry/fallback."""
@@ -122,6 +135,8 @@ class AIClient:
         candidate = next((c for c in self.candidates if c.id == candidate_id), None)
         if candidate is None:
             raise ValueError('候选模型不属于当前任务')
+        if candidate.error or not candidate.api_key:
+            raise ValueError(candidate.error or f'模型 {candidate.id} 缺少凭据')
         actual_timeout = self.timeout if timeout is None else timeout
         if type(actual_timeout) not in (int, float) or not 0 < actual_timeout <= 3600:
             raise ValueError('AI timeout 必须为 0..3600 范围的正数')
@@ -146,8 +161,14 @@ class AIClient:
         if not valid:
             raise ValueError(error)
         normal_attempts = self.retry['normal_retries'] + 1
+        usable_candidates = []
+        for candidate in self.candidates:
+            if candidate.error or not candidate.api_key:
+                print(f'[AI] 跳过未就绪候选 {candidate.id}: {candidate.error or "缺少凭据"}')
+                continue
+            usable_candidates.append(candidate)
         last_error = None
-        for index, candidate in enumerate(self.candidates):
+        for index, candidate in enumerate(usable_candidates):
             slow_delays_left = list(self.retry['congestion_delays'])
             attempt = 0
             while True:
@@ -172,7 +193,7 @@ class AIClient:
                     else:
                         break
                     time.sleep(delay + random.uniform(0, 1))
-            if index + 1 < len(self.candidates):
+            if index + 1 < len(usable_candidates):
                 print(f'[AI] 模型 {candidate.model} 调用失败，尝试备用模型')
         if last_error is None:
             raise ValueError('AI 任务没有可用候选模型')

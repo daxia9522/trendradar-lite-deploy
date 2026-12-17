@@ -2,8 +2,9 @@
 
 This layer owns obtaining and opening a database, not its news/RSS projection.
 Local readers see committed WAL data in one read transaction. Remote readers
-always GET a fresh, standalone object into a private temporary directory; they
-never borrow the writer's cached connections or initialize a missing database.
+reuse a same-run synced local snapshot via a separate read-only connection when
+available, otherwise GET a standalone object into a private temporary directory;
+they never borrow the writer's cached connections or initialize a missing database.
 """
 from __future__ import annotations
 
@@ -187,6 +188,13 @@ class DaySnapshotSource:
             return
         if self.backend.backend_name != "remote":
             raise DaySnapshotError("Unsupported source backend")
+        day_str = _day_string(day)
+        cached_fn = getattr(self.backend, "get_cached_snapshot_path", None)
+        cached_path = cached_fn(kind, day_str) if callable(cached_fn) else None
+        if cached_path is not None:
+            with open_sqlite_snapshot(cached_path, max_bytes=max_bytes) as conn:
+                yield conn
+            return
         try:
             response = self.backend.s3_client.get_object(Bucket=self.backend.bucket_name, Key=key)
         except Exception as error:

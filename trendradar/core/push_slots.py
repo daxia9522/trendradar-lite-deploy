@@ -47,8 +47,16 @@ class PushSlot:
 
     @property
     def name(self) -> str:
-        label = "全天汇总" if self.mode == "daily" else "当前热榜"
-        return f"{self.time} {label}"
+        if self.mode == "daily":
+            return "全天汇总"
+        hour = int(self.time[:2])
+        if 5 <= hour <= 10:
+            return "早间速览"
+        if 11 <= hour <= 14:
+            return "午间速览"
+        if 15 <= hour <= 20:
+            return "傍晚速览"
+        return "晚间速览"
 
     def format(self) -> str:
         return f"{self.time}:{self.mode}"

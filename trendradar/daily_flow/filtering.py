@@ -5,6 +5,18 @@ from trendradar.core.frequency import _word_matches
 from trendradar.report.generator import prepare_report_data
 
 from .market import is_routine_market_quote
+from .models import KeywordRules
+
+
+def normalize_empty_keywords(keywords: KeywordRules) -> KeywordRules:
+    """频率词为空时统一归入虚拟组“全部新闻”，保持与 analyzer 契约一致。"""
+    if keywords.word_groups:
+        return keywords
+    return KeywordRules(
+        [{"required": [], "normal": [], "group_key": "全部新闻"}],
+        [],
+        keywords.global_filters,
+    )
 
 
 def candidate_titles(hotlist, rss_result, *, mode, include_rss):
@@ -50,7 +62,7 @@ def prepare_visible_report(ctx, prepared, stats):
     """生成HTML、分析和发送门控共用的展示名单。"""
     order = set(ctx.region_order)
     regions = ctx.config.get("DISPLAY", {}).get("REGIONS", {})
-    show_new = ctx.show_new_section and "new_items" in order and prepared.mode != "incremental"
+    show_new = ctx.show_new_section and "new_items" in order
     visible_main = stats if "hotlist" in order and regions.get("HOTLIST", True) else []
     # 隐藏主榜不参与新增区去重。
     new_titles = {source: {title: item for title, item in rows.items() if prepared.title_groups[title]}

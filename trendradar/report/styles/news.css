@@ -1,6 +1,6 @@
 /* Daily-only news rules. Every selector is scoped to a news-region root;
    none can style the shared header, AI card, Markdown or page layout. */
-.news-region { margin: 0; padding: 0; color: #1c1c1e; }
+.news-region { padding: 0; color: #1c1c1e; }
 .news-region .news-link, .news-region .rss-link { color: #1d4ed8; text-decoration: none; }
 .news-region .news-link:hover, .news-region .rss-link:hover { text-decoration: underline; }
 .news-region .new-section-title, .news-region .rss-section-title, .news-region .standalone-section-title {
@@ -58,11 +58,12 @@
   border-bottom: 0.75px solid rgba(60, 60, 67, 0.12);
 }
 .news-region .news-item:last-child, .news-region .rss-item:last-child, .news-region .new-item:last-child { border-bottom: none; }
-.news-region .news-item { display: flex; gap: 11px; align-items: center; }
+.news-region .news-item { display: flex; gap: 11px; align-items: flex-start; }
 .news-region .news-number, .news-region .new-item-number {
   flex-shrink: 0;
   width: 20px;
   height: 20px;
+  margin-top: 2px;
   border-radius: 999px;
   background: #f3f4f6;
   color: #6b7280;
@@ -91,7 +92,8 @@
   color: #111827;
 }
 .news-region .new-source-title { margin: 0 0 4px; color: #4b5563; }
-.news-region .new-item { display: grid; grid-template-columns: 20px 44px minmax(0, 1fr); column-gap: 7px; align-items: center; }
+.news-region .new-item { display: grid; grid-template-columns: 20px 44px minmax(0, 1fr); column-gap: 7px; align-items: flex-start; }
+.news-region .new-item.new-item--unranked { grid-template-columns: 20px minmax(0, 1fr); }
 .news-region .new-item-rank, .news-region .rank-num {
   display: inline-flex;
   white-space: nowrap;
@@ -114,6 +116,7 @@
   box-sizing: border-box;
   width: 44px;
   height: 20px;
+  margin-top: 2px;
   line-height: 20px;
   font-size: 12px;
   border-radius: 8px;
@@ -181,7 +184,8 @@
   .news-region .new-section-title, .news-region .rss-section-title, .news-region .standalone-section-title { font-size: 15px; margin: 0 10px 8px; }
   .news-region .news-title, .news-region .new-item-title, .news-region .rss-title { font-size: 14px; line-height: 1.52; }
   .news-region .new-item { grid-template-columns: 18px 36px minmax(0, 1fr); column-gap: 6px; }
-  .news-region .news-number, .news-region .new-item-number { width: 18px; height: 18px; font-size: 11px; }
+  .news-region .new-item.new-item--unranked { grid-template-columns: 18px minmax(0, 1fr); }
+  .news-region .news-number, .news-region .new-item-number { width: 18px; height: 18px; line-height: 18px; font-size: 11px; }
   .news-region .new-item-rank, .news-region .rank-num { min-width: 22px; height: 15px; line-height: 15px; font-size: 9px; padding: 0 2px; }
   .news-region .new-item-rank { width: 36px; height: 18px; line-height: 18px; font-size: 10px; }
   .news-region .source-name { font-size: 12px; }

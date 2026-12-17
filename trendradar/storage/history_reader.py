@@ -118,18 +118,29 @@ class HistoryReader:
             )
 
         rows = cursor.fetchall()
-        news_ids = [row["id"] for row in rows]
         rank_history_map: Dict[str, List[int]] = {}
-        if news_ids:
-            placeholders = ",".join("?" * len(news_ids))
-            cursor.execute(
-                f"""
-                SELECT news_item_id, rank FROM rank_history
-                WHERE news_item_id IN ({placeholders})
-                ORDER BY news_item_id, crawl_time
-                """,
-                news_ids,
-            )
+        if rows:
+            if platform_ids:
+                placeholders = ",".join("?" * len(platform_ids))
+                cursor.execute(
+                    f"""
+                    SELECT rh.news_item_id, rh.rank
+                    FROM rank_history rh
+                    JOIN news_items n ON rh.news_item_id = n.id
+                    WHERE n.platform_id IN ({placeholders})
+                    ORDER BY rh.news_item_id, rh.crawl_time
+                    """,
+                    platform_ids,
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT rh.news_item_id, rh.rank
+                    FROM rank_history rh
+                    JOIN news_items n ON rh.news_item_id = n.id
+                    ORDER BY rh.news_item_id, rh.crawl_time
+                    """
+                )
             for rh_row in cursor.fetchall():
                 news_id = rh_row["news_item_id"]
                 rank_history_map.setdefault(news_id, []).append(rh_row["rank"])

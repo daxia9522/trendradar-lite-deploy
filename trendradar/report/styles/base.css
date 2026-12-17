@@ -30,11 +30,10 @@ body {
 .report-layout {
   margin: 0;
   padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  display: block;
 }
-.report-layout > * { min-width: 0; }
+.report-layout > div { min-width: 0; }
+.report-layout > div + div { margin-top: 8px; }
 @media (prefers-color-scheme: dark) {
   :root {
     --page-bg: #000000;

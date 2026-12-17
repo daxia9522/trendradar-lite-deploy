@@ -80,12 +80,14 @@ class AIAnalyzer:
         analysis_config: Dict[str, Any],
         get_time_func: Callable,
         debug: bool = False,
+        unranked_sources: Optional[set] = None,
     ):
         """初始化 AI 分析器"""
         self.ai_config = ai_config
         self.analysis_config = analysis_config
         self.get_time_func = get_time_func
         self.debug = debug
+        self.unranked_sources = set(unranked_sources or ())
 
         # 创建统一 AI 客户端（LiteLLM）
         self.client = AIClient(ai_config)
@@ -304,16 +306,36 @@ class AIAnalyzer:
     def _format_item_input_line(self, item: Dict[str, Any]) -> str:
         """格式化标题及采集元数据。"""
         title = str(item.get("title", "") or "")
-        source = item.get("source_name", item.get("feed_name", item.get("source", "")))
+        source = (
+            item.get("source_name")
+            or item.get("feed_name")
+            or item.get("source")
+            or item.get("source_id")
+            or ""
+        )
         line = f"- [{source}] {title}" if source else f"- {title}"
+        is_unranked = bool(
+            item.get("feed_id")
+            or item.get("feed_name")
+            or (
+                self.unranked_sources
+                and (
+                    str(source) in self.unranked_sources
+                    or str(item.get("source_id", "") or "") in self.unranked_sources
+                )
+            )
+        )
+        time_range = item.get("time_display") or self._format_time_range(
+            item.get("first_time", ""), item.get("last_time", ""),
+        )
+        if is_unranked:
+            line += f" | 时间:{time_range} | 出现:{item.get('count', 1)}次"
+            return line
         ranks = [rank for rank in item.get("ranks", []) or [] if type(rank) is int and rank > 0]
         rank_range = "-"
         if ranks:
             low, high = min(ranks), max(ranks)
             rank_range = str(low) if low == high else f"{low}-{high}"
-        time_range = item.get("time_display") or self._format_time_range(
-            item.get("first_time", ""), item.get("last_time", ""),
-        )
         line += f" | 排名:{rank_range} | 时间:{time_range} | 出现:{item.get('count', 1)}次"
         if self.include_rank_timeline:
             line += f" | 轨迹:{self._format_rank_timeline(item.get('rank_timeline', []))}"

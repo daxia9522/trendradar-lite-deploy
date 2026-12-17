@@ -15,8 +15,6 @@ def prepare_captured_hotlist(capture: Dict, mode: str, *, business_date: Optiona
         results.setdefault(source, {})[title] = item
         title_info.setdefault(source, {})[title] = item
     new_titles = capture["new_news"]
-    if mode == "incremental":
-        results = new_titles
     return ModeInput(results, capture["news_names"], title_info, new_titles)
 
 

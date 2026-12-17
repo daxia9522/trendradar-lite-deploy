@@ -27,10 +27,6 @@ class DailyRunner:
     """Coordinate explicit collection/input steps, then AI, HTML and delivery."""
 
     MODE_STRATEGIES = {
-        "incremental": {
-            "description": "增量模式（只关注新增新闻，无新增时不推送）",
-            "report_type": "增量分析",
-        },
         "current": {
             "description": "当前榜单模式（当前榜单匹配新闻 + 新增新闻区域 + 按时推送）",
             "report_type": "当前榜单",
@@ -72,16 +68,15 @@ class DailyRunner:
 
     def _init_storage_manager(self) -> None:
         """初始化存储管理器（使用 AppContext）"""
-        # 获取数据保留天数（支持环境变量覆盖）
-        env_retention = os.environ.get("STORAGE_RETENTION_DAYS", "").strip()
-        if env_retention:
-            # 环境变量覆盖配置
-            self.ctx.config["STORAGE"]["RETENTION_DAYS"] = int(env_retention)
-
         self.storage_manager = self.ctx.get_storage_manager()
         print(f"存储后端: {self.storage_manager.backend_name}")
 
-        retention_days = self.ctx.config.get("STORAGE", {}).get("RETENTION_DAYS", 0)
+        storage_cfg = self.ctx.config.get("STORAGE", {})
+        retention_days = (
+            storage_cfg.get("REMOTE", {}).get("RETENTION_DAYS", 0)
+            if self.storage_manager.backend_name == "remote"
+            else storage_cfg.get("LOCAL", {}).get("RETENTION_DAYS", 0)
+        )
         if retention_days > 0:
             print(f"数据保留天数: {retention_days} 天")
 
@@ -135,7 +130,7 @@ class DailyRunner:
         """Read once state only when eligible; never record an execution here."""
         policy = ExecutionPolicy(
             scheduled=getattr(schedule, action),
-            once=getattr(schedule, f"once_{action}"),
+            once=getattr(schedule, "once_push"),
             period_key=schedule.period_key,
             manual_force=self._manual_force_run(),
         )
@@ -152,12 +147,7 @@ class DailyRunner:
 
         already_executed = False
         if policy.check_history:
-            if action == "push":
-                already_executed = self._publication_beacon().load().get("window") == self._publication_window(schedule)
-            else:
-                date_str = (schedule.business_date if schedule and schedule.business_date else None) or self.ctx.format_date()
-                already_executed = self.ctx.create_scheduler().already_executed(
-                    schedule.period_key, action, date_str)
+            already_executed = self._publication_beacon().load().get("window") == self._publication_window(schedule)
             period = schedule.period_name or schedule.period_key
             if already_executed:
                 if policy.manual_force:
@@ -188,7 +178,13 @@ class DailyRunner:
         try:
             ai_config = self.ctx.config.get("AI", {})
             debug_mode = self.ctx.config.get("DEBUG", False)
-            analyzer = AIAnalyzer(ai_config, analysis_config, self.ctx.get_time, debug=debug_mode)
+            analyzer = AIAnalyzer(
+                ai_config,
+                analysis_config,
+                self.ctx.get_time,
+                debug=debug_mode,
+                unranked_sources=self.ctx.unranked_sources,
+            )
 
             # 来源范围只取实际分析材料，不注入独立速览的来源样本。
             source_names = set()
@@ -219,12 +215,6 @@ class DailyRunner:
                     print(f"[AI] 分析完成（有警告: {result.error}）")
                 else:
                     print("[AI] 分析完成")
-
-                # 记录 AI 分析
-                if schedule.once_analyze and schedule.period_key:
-                    scheduler = self.ctx.create_scheduler()
-                    date_str = schedule.business_date or self.ctx.format_date()
-                    scheduler.record_execution(schedule.period_key, "analyze", date_str)
             else:
                 print(f"[AI] 分析失败: {result.error}")
 
@@ -380,7 +370,7 @@ class DailyRunner:
         rss_result = self._process_rss_data_by_mode(
             frozen, keywords, defer_grouping=True, business_date=business_date,
         )
-        from .filtering import candidate_titles, keyword_groups
+        from .filtering import candidate_titles, keyword_groups, normalize_empty_keywords
         titles = candidate_titles(hotlist, rss_result, mode=self.report_mode,
                                   include_rss=self.ctx.config.get("DISPLAY", {}).get("REGIONS", {}).get("RSS", True))
         filter_fallback = False
@@ -392,10 +382,13 @@ class DailyRunner:
                 title_groups = {title: selection.group_for(title) for title in titles}
             except FilterError as error:
                 print(f"[筛选] {error}；本轮整体回退本地关键词筛选")
-                keywords = KeywordRules(*deepcopy(self.ctx.load_frequency_words(self.frequency_file)))
+                keywords = normalize_empty_keywords(
+                    KeywordRules(*deepcopy(self.ctx.load_frequency_words(self.frequency_file)))
+                )
                 title_groups = keyword_groups(titles, keywords)
                 filter_fallback = True
         else:
+            keywords = normalize_empty_keywords(keywords)
             title_groups = keyword_groups(titles, keywords)
         rss_result = rss.group_rss_input(
             rss_result, mode=self.report_mode, config=self.ctx.config, keywords=keywords,

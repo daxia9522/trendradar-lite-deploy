@@ -70,7 +70,18 @@ def _format_section_title(title: str, count: str = '') -> str:
     return label
 
 
-def _render_hotlist(report_data: Dict, *, display_mode: str) -> str:
+def _is_unranked_source(unranked_sources: Optional[set], *keys: Any) -> bool:
+    if not unranked_sources:
+        return False
+    return any(str(k) in unranked_sources for k in keys if k)
+
+
+def _render_hotlist(
+    report_data: Dict,
+    *,
+    display_mode: str,
+    unranked_sources: Optional[set] = None,
+) -> str:
     stats_html = ""
     if report_data["stats"]:
         display_stats = (
@@ -106,9 +117,13 @@ def _render_hotlist(report_data: Dict, *, display_mode: str) -> str:
                     if matched_keyword:
                         stats_html += f'<span class="keyword-tag">[{html_escape(matched_keyword)}]</span>'
 
-                # 处理排名显示
+                # 处理排名显示（非榜单时间流信源隐藏伪排名）
                 ranks = title_data.get("ranks", [])
-                if ranks:
+                if ranks and not _is_unranked_source(
+                    unranked_sources,
+                    title_data.get("source_id"),
+                    title_data.get("source_name"),
+                ):
                     min_rank = min(ranks)
                     max_rank = max(ranks)
                     rank_threshold = title_data.get("rank_threshold", 10)
@@ -180,7 +195,12 @@ def _render_hotlist(report_data: Dict, *, display_mode: str) -> str:
     return stats_html
 
 
-def _render_new_items(report_data: Dict, *, show_new_section: bool) -> str:
+def _render_new_items(
+    report_data: Dict,
+    *,
+    show_new_section: bool,
+    unranked_sources: Optional[set] = None,
+) -> str:
     new_titles_html = ""
     if show_new_section and report_data["new_titles"]:
         new_section_title = _format_section_title(
@@ -199,30 +219,37 @@ def _render_new_items(report_data: Dict, *, show_new_section: bool) -> str:
 <div class="new-source-group inner-card">
 <div class="new-source-title">{escaped_source} · {titles_count}条</div>"""
 
+            source_unranked = _is_unranked_source(
+                unranked_sources,
+                source_data.get("source_id"),
+                source_data.get("source_name"),
+            )
             # 为新增新闻也添加序号
             for idx, title_data in enumerate(source_data["titles"], 1):
                 ranks = title_data.get("ranks", [])
+                rank_html = ""
+                if not source_unranked:
+                    # 处理新增新闻的排名显示
+                    rank_class = ""
+                    if ranks:
+                        min_rank = min(ranks)
+                        if min_rank <= 3:
+                            rank_class = "top"
+                        elif min_rank <= title_data.get("rank_threshold", 10):
+                            rank_class = "high"
 
-                # 处理新增新闻的排名显示
-                rank_class = ""
-                if ranks:
-                    min_rank = min(ranks)
-                    if min_rank <= 3:
-                        rank_class = "top"
-                    elif min_rank <= title_data.get("rank_threshold", 10):
-                        rank_class = "high"
-
-                    if len(ranks) == 1:
-                        rank_text = str(ranks[0])
+                        if len(ranks) == 1:
+                            rank_text = str(ranks[0])
+                        else:
+                            rank_text = f"{min(ranks)}-{max(ranks)}"
                     else:
-                        rank_text = f"{min(ranks)}-{max(ranks)}"
-                else:
-                    rank_text = "?"
+                        rank_text = "?"
+                    rank_html = f'\n<div class="new-item-rank {rank_class}">{rank_text}</div>'
 
+                item_class = "new-item new-item--unranked" if source_unranked else "new-item"
                 new_titles_html += f"""
-<div class="new-item">
-<div class="new-item-number">{idx}</div>
-<div class="new-item-rank {rank_class}">{rank_text}</div>
+<div class="{item_class}">
+<div class="new-item-number">{idx}</div>{rank_html}
 <div class="new-item-content">
 <div class="new-item-title">"""
 
@@ -357,6 +384,7 @@ def _render_standalone_html(
     data: Optional[Dict],
     *,
     parse_timestamp: Callable[[str], datetime] = datetime.fromisoformat,
+    unranked_sources: Optional[set] = None,
 ) -> str:
     """渲染独立展示区 HTML（复用热点词汇统计区样式）
 
@@ -457,33 +485,34 @@ def _render_standalone_html(
 <div class="news-content">
 <div class="news-header">"""
 
-            # 排名显示（复用 rank-num 样式，无 # 前缀）
-            if ranks:
-                min_rank = min(ranks)
-                max_rank = max(ranks)
+            # 排名显示（复用 rank-num 样式，无 # 前缀；非榜单源隐藏）
+            if not _is_unranked_source(unranked_sources, platform.get("id"), platform_name):
+                if ranks:
+                    min_rank = min(ranks)
+                    max_rank = max(ranks)
 
-                # 确定排名等级
-                if min_rank <= 3:
-                    rank_class = "top"
-                elif min_rank <= 10:
-                    rank_class = "high"
-                else:
-                    rank_class = ""
+                    # 确定排名等级
+                    if min_rank <= 3:
+                        rank_class = "top"
+                    elif min_rank <= 10:
+                        rank_class = "high"
+                    else:
+                        rank_class = ""
 
-                if min_rank == max_rank:
-                    rank_text = str(min_rank)
-                else:
-                    rank_text = f"{min_rank}-{max_rank}"
+                    if min_rank == max_rank:
+                        rank_text = str(min_rank)
+                    else:
+                        rank_text = f"{min_rank}-{max_rank}"
 
-                standalone_html += f'<span class="rank-num {rank_class}">{rank_text}</span>'
-            elif rank > 0:
-                if rank <= 3:
-                    rank_class = "top"
-                elif rank <= 10:
-                    rank_class = "high"
-                else:
-                    rank_class = ""
-                standalone_html += f'<span class="rank-num {rank_class}">{rank}</span>'
+                    standalone_html += f'<span class="rank-num {rank_class}">{rank_text}</span>'
+                elif rank > 0:
+                    if rank <= 3:
+                        rank_class = "top"
+                    elif rank <= 10:
+                        rank_class = "high"
+                    else:
+                        rank_class = ""
+                    standalone_html += f'<span class="rank-num {rank_class}">{rank}</span>'
 
             # 时间显示（复用 time-info 样式，将 HH-MM 转换为 HH:MM）
             if first_time and last_time and first_time != last_time:
@@ -596,6 +625,7 @@ def render_report_body(
     ai_analysis: Optional[Any] = None,
     show_new_section: bool = True,
     parse_timestamp: Callable[[str], datetime] = datetime.fromisoformat,
+    unranked_sources: Optional[set] = None,
 ) -> str:
     """Render daily sections in the requested order, retaining empty-section rules."""
     html = ""
@@ -611,8 +641,12 @@ def render_report_body(
 </ul>
 </div>"""
 
-    stats_html = _render_hotlist(report_data, display_mode=display_mode)
-    new_titles_html = _render_new_items(report_data, show_new_section=show_new_section)
+    stats_html = _render_hotlist(
+        report_data, display_mode=display_mode, unranked_sources=unranked_sources,
+    )
+    new_titles_html = _render_new_items(
+        report_data, show_new_section=show_new_section, unranked_sources=unranked_sources,
+    )
     rss_stats_html = _render_rss_stats_html(rss_items, "RSS 订阅更新") if rss_items else ""
     # RSS new items belong to the same visibility gate as new hotlist items.
     rss_new_html = (
@@ -620,7 +654,9 @@ def render_report_body(
         if show_new_section and rss_new_items
         else ""
     )
-    standalone_html = _render_standalone_html(standalone_data, parse_timestamp=parse_timestamp)
+    standalone_html = _render_standalone_html(
+        standalone_data, parse_timestamp=parse_timestamp, unranked_sources=unranked_sources,
+    )
     ai_html = render_ai_analysis_html_rich(ai_analysis) if ai_analysis else ""
 
     region_contents = {
@@ -659,6 +695,7 @@ def render_daily_html(
     analysis_model: str = "",
     show_new_section: bool = True,
     parse_timestamp: Callable[[str], datetime] = datetime.fromisoformat,
+    unranked_sources: Optional[set] = None,
 ) -> str:
     """Render a daily document using a timestamp supplied by its caller."""
     if region_order is None:
@@ -673,13 +710,9 @@ def render_daily_html(
         ai_analysis=ai_analysis,
         show_new_section=show_new_section,
         parse_timestamp=parse_timestamp,
+        unranked_sources=unranked_sources,
     ).strip()
-    if mode == "current":
-        mode_label = "当前榜单"
-    elif mode == "incremental":
-        mode_label = "增量分析"
-    else:
-        mode_label = "全天汇总"
+    mode_label = "当前榜单" if mode == "current" else "全天汇总"
     # Match html_escape's old type boundary without escaping text twice.
     display_model = analysis_model or "未启用"
     if not isinstance(display_model, str):

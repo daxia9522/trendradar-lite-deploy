@@ -173,6 +173,7 @@ class ModelRegistry:
         self.models = {}
         self._keys = {}
         self._bases = {}
+        self._base_errors = {}
         for ident, group in self.groups.items():
             if not isinstance(ident, str) or not _ID.fullmatch(ident):
                 raise ValueError('连接组 ID 格式错误')
@@ -182,16 +183,21 @@ class ModelRegistry:
             if len(refs) != 1 or not isinstance(group[refs[0]], str) or not _ENV.fullmatch(group[refs[0]]):
                 raise ValueError('连接组须且仅须配置一个有效凭据引用')
             base = group.get('api_base', '')
+            base_error = ''
             if 'api_base_env' in group:
                 ref = group['api_base_env']
                 if 'api_base' in group or not isinstance(ref, str) or not _ENV.fullmatch(ref):
                     raise ValueError('连接组地址须使用 api_base 或有效的 api_base_env 引用，不能同时配置')
-                base = self.env.get(ref, '')
-                if not isinstance(base, str) or not base:
-                    raise ValueError(f'连接组 {ident} 的地址环境变量缺失或为空')
-            if not isinstance(base, str) or api_base_error(base):
+                raw_base = self.env.get(ref, '')
+                if not isinstance(raw_base, str) or not raw_base.strip():
+                    base = ''
+                    base_error = f'连接组 {ident} 缺少地址环境变量 {ref}'
+                else:
+                    base = raw_base.strip()
+            if not base_error and (not isinstance(base, str) or api_base_error(base)):
                 raise ValueError('连接组 API 地址无效')
             self._bases[ident] = base
+            self._base_errors[ident] = base_error
             models = _object(group.get('models'), '组内 models')
             if not models:
                 raise ValueError('组内 models 不能为空')
@@ -205,7 +211,7 @@ class ModelRegistry:
                 self.models[alias] = (ident, model)
             if len(providers) != 1:
                 raise ValueError('同一连接组内模型必须使用同一调用协议')
-            if not base and providers != {'gemini'}:
+            if not base and not base_error and providers != {'gemini'}:
                 raise ValueError('非 Gemini 原生连接组必须明确填写 api_base 或 api_base_env')
         # All task structure is checked, but unused groups do not require credentials.
         for name, task in self.tasks.items():
@@ -267,9 +273,13 @@ class ModelRegistry:
                     self._keys[group_id] = (value, '' if value else f'连接组 {group_id} 缺少凭据')
                 except (OSError, ValueError, UnicodeError):
                     self._keys[group_id] = ('', f'连接组 {group_id} 的凭据文件无法安全读取')
-            key, error = self._keys[group_id]
+            key, key_error = self._keys[group_id]
+            base_error = self._base_errors.get(group_id, '')
+            errors = [err for err in (base_error, key_error) if err]
+            error = '；'.join(errors)
             candidates.append(AICandidate(alias, model, group_id, self._bases[group_id],
                                           key, validate_request_params(node.get('request_params', {})), error))
         # Uppercase keys are an internal loader contract, not a second user config.
-        return {'TASK_NAME': name, 'MODEL': candidates[0].model, 'CANDIDATES': tuple(candidates),
+        first_usable = next((c for c in candidates if not c.error and c.api_key), candidates[0])
+        return {'TASK_NAME': name, 'MODEL': first_usable.model, 'CANDIDATES': tuple(candidates),
                 'TIMEOUT': task['timeout'], 'RETRY': task['retry']}

@@ -114,31 +114,30 @@ RSS_HARD_NEWS_RE = re.compile(
 )
 
 
-def _load_core_weights_from_config() -> None:
-    """Optionally sync the core score weights from config.yaml."""
-    global WEIGHT_RANK, WEIGHT_FREQUENCY, WEIGHT_HOTNESS
-    cfg_path = PROJECT_ROOT / "config" / "config.yaml"
-    if not cfg_path.exists():
-        return
-    try:
-        import yaml  # type: ignore
+DEFAULT_CORE_WEIGHTS = (0.6, 0.3, 0.1)
 
-        data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-        weight = ((data.get("advanced") or {}).get("weight") or {})
-        rank = float(weight.get("rank", WEIGHT_RANK))
-        freq = float(weight.get("frequency", WEIGHT_FREQUENCY))
-        hot = float(weight.get("hotness", WEIGHT_HOTNESS))
+
+def apply_core_weights(weight_config: Optional[Dict[str, Any]] = None) -> None:
+    """Sync core score weights from an already-loaded config dict (normalized)."""
+    global WEIGHT_RANK, WEIGHT_FREQUENCY, WEIGHT_HOTNESS
+    if not isinstance(weight_config, dict):
+        return
+    import math
+    d_rank, d_freq, d_hot = DEFAULT_CORE_WEIGHTS
+    try:
+        rank = float(weight_config.get("RANK_WEIGHT", weight_config.get("rank", d_rank)))
+        freq = float(weight_config.get("FREQUENCY_WEIGHT", weight_config.get("frequency", d_freq)))
+        hot = float(weight_config.get("HOTNESS_WEIGHT", weight_config.get("hotness", d_hot)))
+        if not all(math.isfinite(v) and v >= 0 for v in (rank, freq, hot)):
+            return
         total = rank + freq + hot
         if total <= 0:
             return
         WEIGHT_RANK = rank / total
         WEIGHT_FREQUENCY = freq / total
         WEIGHT_HOTNESS = hot / total
-    except Exception as exc:
-        print(f"[weight] load config.yaml failed, keep defaults: {exc}")
-
-
-_load_core_weights_from_config()
+    except (TypeError, ValueError):
+        return
 
 
 def normalize_title(title: str) -> str:
@@ -603,8 +602,11 @@ def collect_news(
     sim_threshold: float = SIM_THRESHOLD,
     *,
     reader: Optional[HistoryReader] = None,
+    weight_config: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int], Dict[str, Any]]:
     """采集 → 精确合并 → 分池相似聚合 → 配额截断。"""
+    if weight_config is not None:
+        apply_core_weights(weight_config)
     if reader is None:
         reader = HistoryReader(PROJECT_ROOT)
     platform_counter: Dict[str, int] = {}

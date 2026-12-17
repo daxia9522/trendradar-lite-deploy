@@ -19,7 +19,7 @@ from trendradar.core import (
 from trendradar.report import generate_html_report
 from trendradar.report.daily import render_daily_html
 from trendradar.notification import NotificationDispatcher
-from trendradar.storage import get_storage_manager, storage_manager_options
+from trendradar.storage import StorageManager
 
 
 class AppContext:
@@ -57,6 +57,18 @@ class AppContext:
     def platform_ids(self) -> List[str]:
         """获取平台ID列表"""
         return [p["id"] for p in self.platforms]
+
+    @property
+    def unranked_sources(self) -> set:
+        """获取不参与热榜排名的非榜单信源标识集合（含 id 与 name）"""
+        unranked = set()
+        for p in self.platforms:
+            if p.get("ranked", True) is False:
+                if p.get("id"):
+                    unranked.add(str(p["id"]))
+                if p.get("name"):
+                    unranked.add(str(p["name"]))
+        return unranked
 
     @property
     def rss_config(self) -> Dict:
@@ -111,9 +123,9 @@ class AppContext:
     # === 存储操作 ===
 
     def get_storage_manager(self):
-        """获取存储管理器（延迟初始化，单例）"""
+        """获取存储管理器（绑定当前 AppContext 实例，不共享模块级全局单例）"""
         if self._storage_manager is None:
-            self._storage_manager = get_storage_manager(**storage_manager_options(self.config))
+            self._storage_manager = StorageManager.from_config(self.config)
         return self._storage_manager
 
     # === 数据处理 ===
@@ -165,9 +177,6 @@ class AppContext:
             weight_config=self.weight_config,
             max_news_per_keyword=max_news_per_keyword,
             sort_by_position_first=self.config.get("SORT_BY_POSITION_FIRST", False),
-            # Daily novelty is publication-relative; never reread mutable
-            # crawl history or turn midnight into an implicit novelty reset.
-            is_first_crawl_func=lambda: False,
             convert_time_func=self.convert_time_display,
             quiet=quiet,
             group_resolver=group_resolver,
@@ -230,6 +239,7 @@ class AppContext:
             show_new_section=self.show_new_section,
             standalone_data=standalone_data,
             parse_timestamp=datetime.fromisoformat,
+            unranked_sources=self.unranked_sources,
         )
 
     # === 通知发送 ===

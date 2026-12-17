@@ -34,7 +34,7 @@ def render_ai_card(body_html: str, title: Optional[str] = None) -> str:
     if title:
         heading = f'''
           <div class="ai-card__heading">
-            <div class="ai-card__title">{escape(title)}<span class="ai-intel-icon" role="img" aria-label="Apple Intelligence"></span></div>
+            <div class="ai-card__title">{escape(title)} ✨</div>
           </div>'''
     return f'''        <div class="ai-card">
           <div class="ai-card__surface">{heading}

@@ -26,7 +26,6 @@ class ResolvedSchedule:
     analyze: bool                   # 是否执行 AI 分析
     push: bool                      # 是否发送推送通知
     report_mode: str                # 报告模式 (current / daily)
-    once_analyze: bool              # AI 分析是否该槽位每日仅一次
     once_push: bool                 # 推送通知是否该槽位每日仅一次
     business_date: Optional[str] = None  # 解析槽位时冻结的本地业务日期 YYYY-MM-DD
     frequency_file: Optional[str] = None
@@ -66,7 +65,6 @@ class Scheduler:
                 analyze=True,
                 push=True,
                 report_mode=self.fallback_report_mode,
-                once_analyze=False,
                 once_push=False,
                 business_date=business_date,
             )
@@ -86,7 +84,6 @@ class Scheduler:
                 analyze=True,
                 push=True,
                 report_mode=slot.mode,
-                once_analyze=True,
                 once_push=True,
                 business_date=business_date,
             )
@@ -100,7 +97,6 @@ class Scheduler:
                 analyze=False,
                 push=False,
                 report_mode="current",
-                once_analyze=False,
                 once_push=False,
                 business_date=business_date,
             )
@@ -124,11 +120,3 @@ class Scheduler:
             if slot.start <= now_hhmm <= slot.end:
                 return slot
         return None
-
-    def already_executed(self, period_key: str, action: str, date_str: str) -> bool:
-        """检查指定槽位的某个 action 今天是否已执行。"""
-        return self.storage.has_period_executed(date_str, period_key, action)
-
-    def record_execution(self, period_key: str, action: str, date_str: str) -> None:
-        """记录槽位的 action 执行。"""
-        self.storage.record_period_execution(date_str, period_key, action)

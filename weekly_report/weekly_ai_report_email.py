@@ -22,7 +22,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from trendradar.ai.client import AIClient
 from trendradar.context import AppContext
 from trendradar.core.loader import load_ai_tasks, load_config
-from trendradar.core.push_slots import DeliveryWindowError
+from trendradar.core.push_slots import DeliveryWindowError, resolve_config_path
 from trendradar.utils.time import DEFAULT_TIMEZONE
 from trendradar.notification import NotificationDispatcher
 from trendradar.report.weekly import render_weekly_html
@@ -39,19 +39,24 @@ PARTIAL_EMAIL_EXIT_CODE = 6
 HISTORY_READ_EXIT_CODE = 7
 
 
+def _resolve_weekly_config_path() -> str:
+    resolved = resolve_config_path()
+    path = Path(resolved)
+    return str(path if path.is_absolute() else PROJECT_ROOT / path)
+
+
 @lru_cache(maxsize=1)
 def build_report_context() -> AppContext:
     """Resolve the shared report timezone once, on first use rather than import."""
-    config_path = PROJECT_ROOT / "config" / "config.yaml"
     try:
-        return AppContext(load_config(str(config_path)))
+        return AppContext(load_config(_resolve_weekly_config_path()))
     except (FileNotFoundError, OSError, ValueError, TypeError):
         return AppContext({"TIMEZONE": DEFAULT_TIMEZONE})
 
 
-def report_now() -> datetime:
+def report_now(ctx: Optional[AppContext] = None) -> datetime:
     """Return the current time in the report display timezone."""
-    return build_report_context().get_time()
+    return (ctx or build_report_context()).get_time()
 
 
 def load_runtime_env() -> Dict[str, str]:
@@ -59,7 +64,9 @@ def load_runtime_env() -> Dict[str, str]:
     return {key: value for key, value in os.environ.items() if key.startswith("EMAIL_")}
 
 
-def resolve_date_range(start: Optional[str], end: Optional[str]) -> Tuple[datetime, datetime]:
+def resolve_date_range(
+    start: Optional[str], end: Optional[str], *, now: Optional[datetime] = None,
+) -> Tuple[datetime, datetime]:
     if bool(start) ^ bool(end):
         raise SystemExit("--start 和 --end 必须一起传")
     if start and end:
@@ -68,7 +75,7 @@ def resolve_date_range(start: Optional[str], end: Optional[str]) -> Tuple[dateti
         if start_date > end_date:
             raise SystemExit("--start 不能晚于 --end")
         return start_date, end_date
-    end_date = report_now().replace(tzinfo=None)
+    end_date = (now or report_now()).replace(tzinfo=None)
     return end_date - timedelta(days=6), end_date
 
 
@@ -83,12 +90,14 @@ def main() -> int:
     args = parser.parse_args()
 
     env = load_runtime_env()
+    config_path = _resolve_weekly_config_path()
     manager = None
     try:
         try:
             # This strict load is independent of the display-clock fallback.
             # Explicit remote storage must never read leftover local databases.
-            config = load_config(str(PROJECT_ROOT / "config" / "config.yaml"))
+            config = load_config(config_path)
+            ctx = AppContext(config)
             manager = StorageManager.from_config(config, project_root=PROJECT_ROOT)
             reader = HistoryReader(PROJECT_ROOT, source=manager.get_day_source())
         except DeliveryWindowError as exc:
@@ -97,7 +106,7 @@ def main() -> int:
         except Exception as exc:
             print(f"周报历史读取失败，已中止: {type(exc).__name__}")
             return HISTORY_READ_EXIT_CODE
-        return _run_report(args, env, reader)
+        return _run_report(args, env, reader, config=config, config_path=config_path, ctx=ctx)
     finally:
         if manager is not None:
             try:
@@ -107,15 +116,28 @@ def main() -> int:
                 print(f"周报存储资源清理失败: {type(exc).__name__}")
 
 
-def _run_report(args: argparse.Namespace, env: Dict[str, str], reader: HistoryReader) -> int:
+def _run_report(
+    args: argparse.Namespace,
+    env: Dict[str, str],
+    reader: HistoryReader,
+    *,
+    config: Optional[Dict] = None,
+    config_path: Optional[str] = None,
+    ctx: Optional[AppContext] = None,
+) -> int:
     """Run the existing AI/artifact/delivery stages with an injected day reader."""
 
-    start_date, end_date = resolve_date_range(args.start, args.end)
+    start_date, end_date = resolve_date_range(args.start, args.end, now=report_now(ctx))
     try:
         all_news, platform_counter, pipeline_stats = collect_news(
             start_date,
             end_date,
             reader=reader,
+            weight_config=(
+                (config.get("WEIGHT_CONFIG") or config.get("WEIGHT"))
+                if isinstance(config, dict)
+                else (ctx.weight_config if ctx is not None else None)
+            ),
         )
     except Exception as exc:
         # Fail before AI, report writes or email. Keep raw exception text and
@@ -126,7 +148,7 @@ def _run_report(args: argparse.Namespace, env: Dict[str, str], reader: HistoryRe
         print("未读取到可用于生成周报的数据")
         return 1
     tasks = load_ai_tasks(
-        str(PROJECT_ROOT / "config" / "config.yaml"),
+        config_path or _resolve_weekly_config_path(),
         task_names=("weekly_analysis", "weekly_keywords"),
         model_overrides={"weekly_analysis": args.model_id} if args.model_id else None,
     )
@@ -150,7 +172,8 @@ def _run_report(args: argparse.Namespace, env: Dict[str, str], reader: HistoryRe
     keyword_source = keyword_result["source"]
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = report_now().strftime("%Y%m%d-%H%M%S")
+    now_dt = report_now(ctx)
+    stamp = now_dt.strftime("%Y%m%d-%H%M%S")
     dr = f"{start_s} ~ {end_s}"
     base_name = f"weekly-ai-{start_s}-to-{end_s}-{stamp}"
     html_path = OUTPUT_DIR / f"{base_name}.html"
@@ -172,7 +195,7 @@ def _run_report(args: argparse.Namespace, env: Dict[str, str], reader: HistoryRe
     html_path.write_text(
         render_weekly_html(
             title, dr, used_model or ai_model, stats, report_text,
-            generated_at=report_now().strftime("%Y-%m-%d %H:%M:%S"),
+            generated_at=now_dt.strftime("%Y-%m-%d %H:%M:%S"),
         ),
         encoding="utf-8",
     )
